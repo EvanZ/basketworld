@@ -10,7 +10,7 @@ from typing import Any, Iterator
 import duckdb
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def utc_now() -> datetime:
@@ -95,6 +95,8 @@ class TrainingRepository:
             )
             from app.training_backend.leagues import initialize_league_tables
             initialize_league_tables(connection)
+            from app.training_backend.season_repository import initialize_season_tables
+            initialize_season_tables(connection)
             connection.execute(
                 """
                 INSERT INTO schema_migrations (version, applied_at)

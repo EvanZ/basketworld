@@ -208,6 +208,7 @@ class LeagueLibrary:
         directory = self.data_dir / 'leagues' / league_id
         staged = directory.with_name(f'.deleted-{league_id}-{uuid4().hex}')
         moved = False
+        season_staged = []
         with self.repository._lock, self.repository._connection() as connection:
             current = self._get(connection, league_id)
             if request.revision != current['revision'] or request.name != current['draft']['name']:
@@ -229,19 +230,28 @@ class LeagueLibrary:
                     continue
                 if json.loads(path.read_text()).get('league_id') == league_id:
                     raise DraftConflict('This league has a saved run snapshot. Archive it instead.')
+            season_rows = connection.execute('SELECT id, status FROM seasons WHERE league_id=?', [league_id]).fetchall()
+            if any(status in {'starting', 'running', 'stopping'} for _, status in season_rows):
+                raise DraftConflict('This league has an active season. Stop it and wait for its worker to exit before deleting.')
             connection.execute('BEGIN TRANSACTION')
             try:
                 if directory.exists():
                     directory.rename(staged)
                     moved = True
+                from .season_jobs import delete_season_records
+                season_staged = delete_season_records(connection, self.data_dir, [sid for sid, _ in season_rows], in_transaction=True)
                 connection.execute('DELETE FROM league_versions WHERE league_id=?', [league_id])
                 connection.execute('DELETE FROM leagues WHERE id=?', [league_id])
                 connection.execute('COMMIT')
             except Exception:
                 connection.execute('ROLLBACK')
+                for source, target in season_staged:
+                    target.rename(source)
                 if moved:
                     staged.rename(directory)
                 raise
+        for _, target in season_staged:
+            shutil.rmtree(target, ignore_errors=True)
         if moved:
             try:
                 shutil.rmtree(staged)

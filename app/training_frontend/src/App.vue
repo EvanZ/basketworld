@@ -226,6 +226,8 @@ let lastMetricCatalogAt = 0
 const activeRun = computed(() => runs.value.find((run) =>
   ['starting', 'running', 'pausing', 'stopping'].includes(run.status)
 ))
+const workerSlot = ref(null)
+const activeWorker = computed(() => workerSlot.value || activeRun.value)
 const canPause = computed(() => selected.value?.status === 'running')
 const canResume = computed(() => selected.value?.status === 'paused')
 const canRecover = computed(() => ['stopped', 'failed'].includes(selected.value?.status))
@@ -280,6 +282,7 @@ const continuationHistoricalEvalSchedule = computed(() => {
 })
 const canContinue = computed(() => (
   selected.value?.status === 'completed'
+  && !activeWorker.value
   && continuationTarget.value !== null
   && continuationTarget.value <= 1_000_000
   && !continuationHistoricalEvalSchedule.value.error
@@ -797,7 +800,8 @@ async function loadRuns({ preserveSelection = true } = {}) {
   if (loadingRuns.value) return
   loadingRuns.value = true
   try {
-    const nextRuns = await api.listRuns()
+    const [nextRuns, slot] = await Promise.all([api.listRuns(), api.workerSlot()])
+    workerSlot.value = slot
     runs.value = nextRuns
     runsLoaded.value = true
     if (preserveSelection && selected.value) {
@@ -921,7 +925,7 @@ async function withProvenanceConfirmation(requestAction) {
 }
 
 async function resumeRun() {
-  if (!selected.value || (!canResume.value && !canRecover.value) || resumeHistoricalEvalSchedule.value.error) return
+  if (activeWorker.value || !selected.value || (!canResume.value && !canRecover.value) || resumeHistoricalEvalSchedule.value.error) return
   loading.value = true
   error.value = ''
   try {
@@ -1013,10 +1017,10 @@ onBeforeUnmount(() => {
         <button :disabled="!selected" :class="{ active: activeView === 'detail' }" @click="activeView = 'detail'">Run detail</button>
       </nav>
       <div class="worker-card">
-        <span class="eyebrow">TRAINING WORKER</span>
-        <strong>{{ activeRun ? 'Occupied' : 'Available' }}</strong>
-        <small v-if="activeRun">{{ activeRun.name }}</small>
-        <small v-else>One local training slot</small>
+        <span class="eyebrow">CPU WORKER</span>
+        <strong>{{ activeWorker ? 'Occupied' : 'Available' }}</strong>
+        <small v-if="activeWorker">{{ activeWorker.kind === 'season' ? 'Season: ' : '' }}{{ activeWorker.name }}</small>
+        <small v-else>One training or season slot</small>
       </div>
     </aside>
 
@@ -1036,7 +1040,7 @@ onBeforeUnmount(() => {
       <section v-if="activeView === 'runs'" class="panel">
         <div class="panel-heading">
           <div><h2>Experiments</h2><p>Durable workers and their latest persisted state.</p></div>
-          <button class="primary" :disabled="Boolean(activeRun)" @click="openNewRun">New run</button>
+          <button class="primary" :disabled="Boolean(activeWorker)" @click="openNewRun">New run</button>
         </div>
         <div class="run-filters">
           <label for="run-status-filter">Status
@@ -1170,9 +1174,9 @@ onBeforeUnmount(() => {
             </template>
           </div>
           <div class="launch-row wide">
-            <p v-if="activeRun">The single v0 worker is occupied by {{ activeRun.name }}.</p>
+            <p v-if="activeWorker">The CPU worker is occupied by {{ activeWorker.name }}.</p>
             <p v-else>Launches as a detached worker; closing this page will not stop it.</p>
-            <button class="primary" :disabled="launching || Boolean(activeRun) || (config.roster_source === 'league' && !config.league_reference)">{{ launching ? 'Launching…' : 'Launch training' }}</button>
+            <button class="primary" :disabled="launching || Boolean(activeWorker) || (config.roster_source === 'league' && !config.league_reference)">{{ launching ? 'Launching…' : 'Launch training' }}</button>
           </div>
         </form>
         <aside class="panel command-panel">
@@ -1212,7 +1216,7 @@ onBeforeUnmount(() => {
                   <small v-else>Resulting schedule: {{ formatUpdates(resumeHistoricalEvalSchedule.updates) }}</small>
                   <small>Leave blank to keep the current schedule. Changes are saved when resuming.</small>
                 </div>
-                <button class="primary" :disabled="loading || !!resumeHistoricalEvalSchedule.error" @click="resumeRun">{{ canResume ? 'Resume' : 'Recover checkpoint' }}</button>
+                <button class="primary" :disabled="loading || Boolean(activeWorker) || !!resumeHistoricalEvalSchedule.error" @click="resumeRun">{{ canResume ? 'Resume' : 'Recover checkpoint' }}</button>
               </div>
               <div v-if="selected.status === 'completed'" class="continue-control">
                 <div class="continuation-inputs">

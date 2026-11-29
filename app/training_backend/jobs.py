@@ -4,7 +4,6 @@ import json
 import os
 import signal
 import subprocess
-import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -77,7 +76,16 @@ class JobManager:
         self.settings = settings
         self.repository = repository
         self._processes: dict[str, subprocess.Popen[bytes]] = {}
-        self._lock = threading.RLock()
+        self._lock = repository._lock
+        self._season_jobs = None
+
+    @property
+    def seasons(self):
+        with self._lock:
+            if self._season_jobs is None:
+                from .season_jobs import SeasonJobs
+                self._season_jobs = SeasonJobs(self)
+            return self._season_jobs
 
     def _event(
         self,
@@ -125,11 +133,7 @@ class JobManager:
                 return existing
             if config.league_reference and not LEAGUE_TRAINING_AVAILABLE:
                 raise RuntimeError(UNAVAILABLE_MESSAGE)
-            active = self.repository.list_active_runs()
-            if active:
-                raise RuntimeError(
-                    f"Training run {active[0]['id']} is already active; v0 permits one active worker."
-                )
+            self._require_available_worker_slot('')
             run_id = str(uuid4())
             preview = self.preview(config, run_id=run_id)
             # Freeze new defaults in saved configs so future copies/resumes do
@@ -653,6 +657,10 @@ class JobManager:
         return metadata, comparison
 
     def _require_available_worker_slot(self, run_id: str) -> None:
+        from .season_repository import SeasonRepository
+        seasons = SeasonRepository(self.repository).list(active_only=True)
+        if seasons:
+            raise RuntimeError(f"Season {seasons[0]['name']} is active. Stop it and wait for its worker to exit first.")
         for active in self.repository.list_active_runs():
             if active["id"] != run_id:
                 raise RuntimeError(

@@ -655,6 +655,8 @@ class StepBatchOutput(NamedTuple):
     shot_open_probability: Any
     shot_conditional_probability: Any
     shot_block_probability: Any
+    shot_perimeter_contest_candidates: Any = None
+    shot_rim_contest_candidates: Any = None
 
 
 class ReboundDiagnosticTotals(NamedTuple):
@@ -2933,6 +2935,19 @@ def build_shot_profile_batch(static: KernelStatic, state: KernelState, jnp):
         "rim_contested": jnp.any(rim_eligible, axis=-1),
         "block_probability": block_probability,
         "blocker_candidates": blocker_candidates,
+        # Attribution-only bitmasks: no draws or changes to gameplay RNG.
+        "perimeter_contest_candidates": jnp.sum(jnp.where(
+            valid_defender & (pressure_reduction == best_reduction[:, :, None])
+            & (distances > 1)[:, :, None]
+            & (conditional_probability < base_prob)[:, :, None]
+            & static.shot_pressure_enabled.astype(jnp.bool_),
+            jnp.left_shift(jnp.int32(1), jnp.arange(state.positions.shape[1], dtype=jnp.int32)), 0,
+        ), axis=-1, dtype=jnp.int32),
+        "rim_contest_candidates": jnp.sum(jnp.where(
+            rim_eligible & (individual_contest == rim_reduction[:, :, None])
+            & (conditional_probability < base_prob)[:, :, None],
+            jnp.left_shift(jnp.int32(1), jnp.arange(state.positions.shape[1], dtype=jnp.int32)), 0,
+        ), axis=-1, dtype=jnp.int32),
         "conditional_probability": conditional_probability,
         "contested": jnp.where(rim_enabled, jnp.any(rim_eligible, axis=-1), has_pressure & static.shot_pressure_enabled.astype(jnp.bool_)),
         "pressure_multiplier": pressure_multiplier,
@@ -6320,6 +6335,8 @@ def _step_single_minimal(
             shot_blocker=no_player,
             shot_is_finish=zero_flag,
             shot_contested=zero_flag,
+            shot_perimeter_contest_candidates=zero_flag.astype(jnp.int32),
+            shot_rim_contest_candidates=zero_flag.astype(jnp.int32),
             shot_open_probability=zero_float,
             shot_conditional_probability=zero_float,
             shot_block_probability=zero_float,
@@ -7089,6 +7106,8 @@ def _step_single_minimal(
                 shot_blocker=no_player,
                 shot_is_finish=zero_flag,
                 shot_contested=zero_flag,
+                shot_perimeter_contest_candidates=zero_flag.astype(jnp.int32),
+                shot_rim_contest_candidates=zero_flag.astype(jnp.int32),
                 shot_open_probability=zero_float,
                 shot_conditional_probability=zero_float,
                 shot_block_probability=zero_float,
@@ -8032,6 +8051,8 @@ def _step_single_minimal(
                 shot_blocker=jnp.where(shot_active & blocked, blocker, no_player),
                 shot_is_finish=(shot_active & shot_profile["is_finish"][0, safe_holder]).astype(jnp.int8),
                 shot_contested=(shot_active & shot_profile["contested"][0, safe_holder]).astype(jnp.int8),
+                shot_perimeter_contest_candidates=jnp.where(shot_active, shot_profile["perimeter_contest_candidates"][0, safe_holder], jnp.int32(0)),
+                shot_rim_contest_candidates=jnp.where(shot_active, shot_profile["rim_contest_candidates"][0, safe_holder], jnp.int32(0)),
                 shot_open_probability=jnp.where(shot_active, shot_profile["base_probability"][0, safe_holder], zero_float),
                 shot_conditional_probability=jnp.where(shot_active, shot_profile["conditional_probability"][0, safe_holder], zero_float),
                 shot_block_probability=jnp.where(shot_active, shot_profile["block_probability"][0, safe_holder], zero_float),

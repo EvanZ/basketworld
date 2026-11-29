@@ -963,6 +963,7 @@ class JaxDevRuntime:
             "last_action_results": copy.deepcopy(self.last_action_results),
             "episode_rebounds": copy.deepcopy(self.episode_rebounds),
             "episode_check_stats": copy.deepcopy(self.episode_check_stats),
+            "box_score_steps": getattr(self, "_box_score_steps", 0),
             "box_score_players": copy.deepcopy(self._box_score_players),
             "box_score_unattributed_turnovers": copy.deepcopy(
                 self._box_score_unattributed_turnovers
@@ -1014,6 +1015,7 @@ class JaxDevRuntime:
         self.episode_check_stats = copy.deepcopy(
             snapshot.get("episode_check_stats") or self._empty_episode_check_stats()
         )
+        self._box_score_steps = int(snapshot.get("box_score_steps", 0))
         saved_box_score = snapshot.get("box_score_players") or {}
         self._box_score_players = {
             str(pid): {**self._empty_player_box_score(), **copy.deepcopy(saved_box_score.get(str(pid), {}))}
@@ -1228,24 +1230,8 @@ class JaxDevRuntime:
 
     @staticmethod
     def _empty_player_box_score() -> dict[str, int]:
-        return {
-            "pts": 0,
-            "fgm": 0,
-            "fga": 0,
-            "two_pm": 0,
-            "two_pa": 0,
-            "three_pm": 0,
-            "three_pa": 0,
-            "dunk_m": 0,
-            "dunk_a": 0,
-            "orb": 0,
-            "drb": 0,
-            "reb": 0,
-            "ast": 0,
-            "stl": 0,
-            "blk": 0,
-            "tov": 0,
-        }
+        from basketworld_jax.box_score import empty_box_score
+        return empty_box_score()
 
     def _empty_box_score_players(self) -> dict[str, dict[str, int]]:
         return {
@@ -1254,71 +1240,22 @@ class JaxDevRuntime:
         }
 
     def _reset_box_score(self) -> None:
+        self._box_score_steps = 0
         self._box_score_players = self._empty_box_score_players()
         self._box_score_unattributed_turnovers = {"team_a": 0, "team_b": 0}
 
     def _record_box_score_step(self, prev_state: Any, out: Any) -> None:
-        """Accumulate authoritative per-player events from one JAX transition."""
-
-        def player_line(raw_player_id: Any) -> dict[str, int] | None:
-            player_id = _as_int(raw_player_id)
-            if player_id < 0 or player_id >= self.n_players:
-                return None
-            return self._box_score_players[str(player_id)]
-
-        if _as_bool(out.shot_attempt[0]):
-            line = player_line(out.shot_shooter[0])
-            if line is not None:
-                shot_type = _as_int(out.shot_type[0])
-                made = _as_bool(out.shot_success[0])
-                line["fga"] += 1
-                line["fgm"] += int(made)
-                if shot_type == SHOT_TYPE_THREE:
-                    line["three_pa"] += 1
-                    line["three_pm"] += int(made)
-                else:
-                    line["two_pa"] += 1
-                    line["two_pm"] += int(made)
-                if shot_type == SHOT_TYPE_DUNK:
-                    line["dunk_a"] += 1
-                    line["dunk_m"] += int(made)
-                if made:
-                    line["pts"] += int(round(_as_float(out.shot_value[0])))
-
-        if _as_bool(getattr(out, "shot_blocked", np.asarray([0]))[0]):
-            blocker = player_line(getattr(out, "shot_blocker", np.asarray([-1]))[0])
-            if blocker is not None:
-                blocker["blk"] += 1
-
-        if _as_bool(getattr(out, "assist", np.asarray([0]))[0]):
-            line = player_line(getattr(out, "assist_passer", np.asarray([-1]))[0])
-            if line is not None:
-                line["ast"] += 1
-
-        if _as_bool(getattr(out, "rebound_attempt", np.asarray([0]))[0]):
-            line = player_line(getattr(out, "rebound_winner", np.asarray([-1]))[0])
-            if line is not None:
-                if _as_bool(getattr(out, "offensive_rebound", np.asarray([0]))[0]):
-                    line["orb"] += 1
-                elif _as_bool(getattr(out, "defensive_rebound", np.asarray([0]))[0]):
-                    line["drb"] += 1
-                line["reb"] += 1
-
-        if _as_bool(getattr(out, "turnover", np.asarray([0]))[0]):
-            line = player_line(getattr(out, "turnover_player", np.asarray([-1]))[0])
-            if line is not None:
-                line["tov"] += 1
-            else:
-                team_a_was_offense = (
-                    not self.multi_possession_enabled
-                    or _as_int(_field0(prev_state, "offense_team")) == TEAM_A
-                )
-                team_key = "team_a" if team_a_was_offense else "team_b"
-                self._box_score_unattributed_turnovers[team_key] += 1
-
-        stealer = player_line(getattr(out, "steal_player", np.asarray([-1]))[0])
-        if stealer is not None and _as_bool(getattr(out, "turnover", np.asarray([0]))[0]):
-            stealer["stl"] += 1
+        from basketworld_jax.box_score import EVENT_FIELDS, record_event
+        event = {key: np.asarray(getattr(out, key))[0].item()
+                 for key in EVENT_FIELDS if getattr(out, key, None) is not None}
+        turnovers = [self._box_score_unattributed_turnovers["team_a"],
+                     self._box_score_unattributed_turnovers["team_b"]]
+        record_event([self._box_score_players[str(pid)] for pid in range(self.n_players)],
+                     turnovers, event, prior_offense_team=_as_int(_field0(prev_state, "offense_team")),
+                     attribution_seed=int(getattr(self.environment_config, "seed", 0)) & 0xFFFFFFFF,
+                     step=getattr(self, "_box_score_steps", 0))
+        self._box_score_steps = getattr(self, "_box_score_steps", 0) + 1
+        self._box_score_unattributed_turnovers = dict(zip(("team_a", "team_b"), turnovers))
 
     def _box_score_payload(self, *, team_a_score: float, team_b_score: float) -> dict[str, Any]:
         def team_payload(team_key: str, player_ids: list[int], score: float) -> dict[str, Any]:

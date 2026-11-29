@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from './api'
+import SeasonManager from './SeasonManager.vue'
 
 const leagues = ref([])
 const options = ref(null)
@@ -221,7 +222,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="league-manager">
-    <p class="league-notice">Create reusable leagues here, then select a published version when starting league training. Season records and player statistics will come with competition evaluation.</p>
+    <p class="league-notice">Create reusable leagues here, then select a published version when starting league training. Use Seasons inside each league to evaluate checkpoints and record standings and player statistics.</p>
     <div v-if="error" role="alert" class="error-banner">{{ error }} <button v-if="dirty" @click="saveDraft">Retry save</button></div>
     <div class="league-toolbar">
       <label class="toggle"><input v-model="showArchived" type="checkbox" @change="refresh" /> Show archived leagues and versions</label>
@@ -263,12 +264,13 @@ onBeforeUnmount(() => {
           <button :disabled="busy" @click="startDelete">Delete league…</button>
         </div>
         <div v-if="deletingLeague" class="league-delete" role="group" aria-label="Delete league confirmation">
-          <p>Permanently delete <strong>{{ draft.name }}</strong>, all its players, rosters, and published versions from the league library? This cannot be undone. Active or paused runs block deletion. Stopped, completed, and failed runs retain their own saved league snapshots and checkpoints.</p>
+          <p>Permanently delete <strong>{{ draft.name }}</strong>, all its players, rosters, published versions, and all seasons and their results from the league library? This cannot be undone. Active seasons and active or paused runs block deletion. Stopped, completed, and failed runs retain their own saved league snapshots and checkpoints.</p>
           <label>Type the league name to confirm<input v-model="deleteName" :disabled="busy" aria-label="League name to delete" /></label>
           <button :disabled="busy || deleteName !== draft.name" @click="deleteLeague">Permanently delete league</button>
           <button :disabled="busy" @click="deletingLeague = false">Cancel deletion</button>
         </div>
         <p>{{ shown.team_count }} teams · {{ shown.team_size }} players per team · Skill schema {{ shown.skill_schema_version }} · Seed {{ shown.seed }}</p>
+        <SeasonManager :key="shown.league_id" :league-id="shown.league_id" :versions="selected.versions" :archived="selected.archived" />
         <section class="league-config" aria-label="Saved league configuration">
           <h3>League configuration</h3>
           <p>{{ snapshot ? `Published v${snapshot.version}` : 'Current draft' }} · Saved settings, read only. Individual player edits do not change these distributions.</p>

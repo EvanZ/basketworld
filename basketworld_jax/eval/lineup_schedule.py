@@ -660,7 +660,10 @@ def validate_lineup_schedule(
         if schedule.schema_version == _LEGACY_LINEUP_SCHEDULE_SCHEMA_VERSION
         else _OPTIMIZER_VERSION
     )
-    if schedule.optimizer_version != expected_optimizer:
+    allowed_optimizers = {expected_optimizer}
+    if schedule.schema_version == 3:
+        allowed_optimizers.add("season-double-round-robin-v1")
+    if schedule.optimizer_version not in allowed_optimizers:
         raise LineupScheduleError(
             f"Unsupported lineup optimizer {schedule.optimizer_version!r}."
         )

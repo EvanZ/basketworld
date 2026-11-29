@@ -1070,6 +1070,7 @@ def _build_native_eval_runner(
     *,
     fixed_pool_rng_streams: bool = False,
     game_clock_mode: bool = False,
+    season_mode: bool = False,
 ):
     step_batch = step_batch_game_clock if game_clock_mode else step_batch_minimal
 
@@ -1903,6 +1904,21 @@ def _build_native_eval_runner(
                     next_completed_pass_boundary,
                     next_offensive_rebound_boundary,
                 )
+            if season_mode:
+                # Small host event stream for bounded season chunks. All unused
+                # spatial/value diagnostics above are removed by JAX dead-code elimination.
+                event_fields = (
+                    "shot_attempt", "shot_success", "shot_shooter", "shot_type", "shot_value",
+                    "shot_blocked", "shot_blocker", "assist", "assist_passer", "rebound_attempt",
+                    "rebound_winner", "offensive_rebound", "defensive_rebound", "turnover",
+                    "turnover_player", "steal_player", "shot_perimeter_contest_candidates",
+                    "shot_rim_contest_candidates", "done", "truncated", "truncation_reason", "possession_end_reason",
+                )
+                trace = {name: getattr(env_out, name) for name in event_fields}
+                trace["prior_offense_team"] = policy_state.offense_team
+                for name in ("team_a_score", "team_b_score", "team_a_completed_possessions",
+                             "team_b_completed_possessions", "game_clock_remaining", "overtime_round"):
+                    trace[name] = getattr(env_out.state, name)
             return next_carry, trace
 
         initial_completed_pass_boundary = jnp.zeros(
@@ -1928,13 +1944,13 @@ def _build_native_eval_runner(
                 initial_offensive_rebound_boundary,
             )
         )
-        _, trace = jax.lax.scan(
+        final_carry, trace = jax.lax.scan(
             _scan_step,
             initial_carry,
             xs=None,
             length=int(horizon),
         )
-        return trace
+        return (final_carry, trace) if season_mode else trace
 
     return jax.jit(_runner, static_argnums=(7, 8, 9, 10, 12, 13, 14))
 

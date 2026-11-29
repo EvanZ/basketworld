@@ -29,6 +29,8 @@ const STAT_COLUMNS = [
   ['ast', 'AST'],
   ['stl', 'STL'],
   ['blk', 'BLK'],
+  ['perimeter_contests', 'PER CON'],
+  ['rim_contests', 'RIM CON'],
   ['tov', 'TOV'],
 ];
 

@@ -1910,6 +1910,7 @@ def test_jax_dev_runtime_box_score_accumulates_authoritative_events_and_team_tot
             shot_type=np.asarray([3]),
             shot_success=np.asarray([1]),
             shot_value=np.asarray([3.0]),
+            shot_perimeter_contest_candidates=np.asarray([1 << stealer]),
             assist=np.asarray([1]),
             assist_passer=np.asarray([passer]),
         ),
@@ -1922,6 +1923,7 @@ def test_jax_dev_runtime_box_score_accumulates_authoritative_events_and_team_tot
             shot_type=np.asarray([SHOT_TYPE_DUNK]),
             shot_success=np.asarray([0]),
             shot_value=np.asarray([2.0]),
+            shot_rim_contest_candidates=np.asarray([1 << stealer]),
             rebound_attempt=np.asarray([1]),
             rebound_winner=np.asarray([rebounder]),
             offensive_rebound=np.asarray([1]),
@@ -1962,11 +1964,17 @@ def test_jax_dev_runtime_box_score_accumulates_authoritative_events_and_team_tot
         "stl": 0,
         "blk": 0,
         "tov": 1,
+        "perimeter_contests": 0,
+        "rim_contests": 0,
     }
     assert player_rows[passer]["ast"] == 1
     assert player_rows[rebounder]["orb"] == 1
     assert player_rows[rebounder]["reb"] == 1
     assert ai_rows[stealer]["stl"] == 1
+    assert ai_rows[stealer]["perimeter_contests"] == 1
+    assert ai_rows[stealer]["rim_contests"] == 1
+    assert payload["ai"]["totals"]["perimeter_contests"] == 1
+    assert payload["ai"]["totals"]["rim_contests"] == 1
     assert payload["player"]["totals"]["pts"] == 4
     assert payload["player"]["unattributed_points"] == 1
     assert payload["player"]["totals"]["tov"] == 2

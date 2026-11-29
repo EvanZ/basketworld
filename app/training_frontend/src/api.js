@@ -38,6 +38,15 @@ async function requestText(path) {
 }
 
 export const api = {
+  workerSlot: () => request('/worker-slot'),
+  listSeasons: id => request(`/leagues/${id}/seasons`),
+  getSeason: id => request(`/seasons/${id}`),
+  seasonCheckpoints: id => request(`/runs/${id}/season-checkpoints`),
+  previewSeason: payload => request('/seasons/preview', {method:'POST', body:JSON.stringify(payload)}),
+  createSeason: payload => request('/seasons', {method:'POST', body:JSON.stringify(payload)}),
+  seasonAction: (id, action) => request(`/seasons/${id}/${action}`, {method:'POST'}),
+  deleteSeason: (id, name) => request(`/seasons/${id}`, {method:'DELETE', body:JSON.stringify({name})}),
+  seasonGame: (id, gameId) => request(`/seasons/${id}/games/${encodeURIComponent(gameId)}`),
   leagueOptions: () => request('/leagues/options'),
   listLeagues: (includeArchived = false) => request(`/leagues?include_archived=${includeArchived}`),
   getLeague: (id) => request(`/leagues/${id}`),

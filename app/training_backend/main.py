@@ -14,6 +14,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.training_backend.config import Settings
 from app.training_backend.league_routes import league_router
+from app.training_backend.season_routes import season_router
+from app.training_backend.season_jobs import recover_deleted_season_directories
 from app.training_backend.application_training import (
     load_application_config_schema,
     resolve_run_config_schema,
@@ -55,6 +57,7 @@ manager = JobManager(settings, repository)
 async def _poll_jobs() -> None:
     while True:
         await asyncio.to_thread(manager.poll)
+        await asyncio.to_thread(manager.seasons.poll)
         await asyncio.sleep(settings.poll_interval_seconds)
 
 
@@ -62,7 +65,9 @@ async def _poll_jobs() -> None:
 async def lifespan(_: FastAPI):
     settings.ensure_directories()
     repository.initialize()
+    recover_deleted_season_directories(repository, settings.data_dir)
     manager.poll()
+    manager.seasons.poll()
     poller = asyncio.create_task(_poll_jobs())
     try:
         yield
@@ -87,6 +92,7 @@ app.add_middleware(
 
 
 app.include_router(league_router(lambda: repository, lambda: settings))
+app.include_router(season_router(lambda: manager.seasons))
 
 
 def _run_or_404(run_id: str) -> dict:
