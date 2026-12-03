@@ -25,6 +25,7 @@ import { isLegacyLayupMetric, metricPickerCatalog, scoringMetricGroup } from './
 import OpponentUsageChart from './OpponentUsageChart.vue'
 import LeagueManager from './LeagueManager.vue'
 import LeagueSelector from './LeagueSelector.vue'
+import RosterMatchmaking from './RosterMatchmaking.vue'
 
 const defaultConfig = () => ({
   name: `halfcourt-${new Date().toISOString().slice(0, 10)}`,
@@ -46,6 +47,11 @@ const defaultConfig = () => ({
   require_all_offense_clear: false,
   multi_possession_use_inbounds: true,
   overrides: {},
+  roster_matchmaking: 'uniform',
+  roster_pfsp_exponent: 1.0,
+  roster_pfsp_epsilon: 0.10,
+  roster_pfsp_half_life_updates: 500,
+  roster_pfsp_max_effective_games: 256,
   roster_source: 'random',
   league_team_probability: 0.75,
   league_reference: null,
@@ -53,11 +59,13 @@ const defaultConfig = () => ({
 
 const PIN_STORAGE_KEY = 'basketworld.training.pinned-configs.v1'
 const PIN_MIGRATION_KEY = 'basketworld.training.pinned-configs.migration.v1'
-const PIN_MIGRATION_VERSION = 'shot-defense-v10'
+const PIN_MIGRATION_VERSION = 'pfsp-exponents-visible-v12'
 const MIGRATED_PINNED_FIELDS = [
   'opponent_snapshot_every_updates',
   'opponent_pool_size',
   'opponent_pool_sampling',
+  'roster_pfsp_exponent',
+  'opponent_pfsp_exponent',
   'opponent_pfsp_alpha',
   'opponent_pfsp_epsilon',
   'entropy_decay_updates',
@@ -96,6 +104,8 @@ const DEFAULT_PINNED_FIELDS = [
   'opponent_snapshot_every_updates',
   'opponent_pool_size',
   'opponent_pool_sampling',
+  'roster_pfsp_exponent',
+  'opponent_pfsp_exponent',
   'opponent_pfsp_alpha',
   'opponent_pfsp_epsilon',
   'mlflow_run_name',
@@ -126,6 +136,7 @@ const DEFAULT_PINNED_FIELDS = [
   'multi_possession_use_inbounds',
 ]
 const APP_CONFIG_KEYS = {
+  roster_pfsp_exponent: 'roster_pfsp_exponent',
   mlflow_run_name: 'name',
   mlflow_experiment_name: 'mlflow_experiment_name',
   num_updates: 'num_updates',
@@ -294,7 +305,7 @@ const filteredConfigSchema = computed(() => {
   const query = configSearch.value.trim().toLowerCase()
   return configSchema.value.filter((field) => {
     if (field.frozen && !showFrozenConfigs.value) return false
-    if (field.internal && !showInternalConfigs.value) return false
+    if (field.internal && !showInternalConfigs.value && !Object.prototype.hasOwnProperty.call(APP_CONFIG_KEYS, field.name)) return false
     return !query || [field.name, field.help, field.category, field.type]
       .some((value) => String(value || '').toLowerCase().includes(query))
   })
@@ -350,6 +361,11 @@ const estimatedRemainingCaption = computed(() => remainingTrainingTimeCaption(
 ))
 
 const applicationConfigValues = computed(() => ({
+  roster_matchmaking: config.value.roster_matchmaking,
+  roster_pfsp_exponent: config.value.roster_pfsp_exponent,
+  roster_pfsp_epsilon: config.value.roster_pfsp_epsilon,
+  roster_pfsp_half_life_updates: config.value.roster_pfsp_half_life_updates,
+  roster_pfsp_max_effective_games: config.value.roster_pfsp_max_effective_games,
   roster_source: config.value.roster_source,
   league_team_probability: config.value.league_team_probability,
   num_updates: config.value.num_updates,
@@ -769,6 +785,7 @@ function cloneRun(run) {
   }
   rememberHistoricalEvalSchedule(config.value)
   activeView.value = 'new'
+  loadConfigSchema()
 }
 
 async function importFromMlflow() {
@@ -989,6 +1006,7 @@ onMounted(async () => {
   await Promise.all([loadRuns(), loadPreview(), loadConfigSchema()])
   refreshTimer = window.setInterval(() => loadRuns(), 2500)
   metricRefreshTimer = window.setInterval(() => {
+    if (activeView.value === 'new') loadConfigSchema()
     if (activeView.value === 'detail') {
       loadMetrics()
       loadHistoricalElo()
@@ -1166,8 +1184,20 @@ onBeforeUnmount(() => {
             </div>
           </details>
           <div class="wide league-roster-controls">
-            <label>Roster source<select v-model="config.roster_source" @change="config.league_reference = null"><option value="random">Random teams</option><option value="league">League + fresh teams</option></select></label>
+            <label>Roster source<select v-model="config.roster_source" @change="config.league_reference = null; if (config.roster_source === 'random') config.roster_matchmaking = 'uniform'"><option value="random">Random teams</option><option value="league">League + fresh teams</option></select></label>
             <template v-if="config.roster_source === 'league'">
+              <label>Roster matchmaking<select aria-label="Roster matchmaking" v-model="config.roster_matchmaking"><option value="uniform">Uniform</option><option value="pfsp">PFSP</option></select></label>
+              <details v-if="config.roster_matchmaking === 'pfsp'" class="wide">
+                <summary>Advanced roster matchmaking</summary>
+                <div class="form-grid">
+                  <label>Roster PFSP exponent<input aria-label="Roster PFSP exponent" type="number" min="0" step="any" v-model.number="config.roster_pfsp_exponent" @input="delete configInputDrafts.roster_pfsp_exponent" /><small>roster_pfsp_exponent · 1 preserves existing behavior; 4 favors closer matchups more strongly.</small></label>
+                  <label>Uniform exploration (%)<input aria-label="Roster uniform exploration (%)" type="number" min="0" max="100" step="1" :value="config.roster_pfsp_epsilon * 100" @input="config.roster_pfsp_epsilon = Number($event.target.value) / 100" /></label>
+                  <label>Evidence half-life (updates)<input aria-label="Roster evidence half-life (updates)" type="number" min="1" v-model.number="config.roster_pfsp_half_life_updates" /></label>
+                  <label>Maximum weighted games per pairing<input aria-label="Maximum weighted games per pairing" type="number" min="1" v-model.number="config.roster_pfsp_max_effective_games" /></label>
+                </div>
+                <p>Learner rosters stay uniformly sampled. Opponent rosters favor competitive matchups using recent results pooled across policies. PFSP applies when both teams come from the league.</p>
+                <p v-if="config.league_team_probability === 0">At 0% league probability, no roster PFSP matchups will occur.</p>
+              </details>
               <label>League team probability (%)<input aria-label="League team probability (%)" type="number" min="0" max="100" step="1" :value="config.league_team_probability * 100" @input="config.league_team_probability = Number($event.target.value) / 100" /></label>
               <p>Saved players keep the published league's exact skills, and fresh teams use its saved distributions. Copied run skill-distribution settings are inactive in this mode; all other copied settings are retained. Each side chooses its source independently. Roster settings stay fixed through resume and extensions.</p>
               <LeagueSelector v-model="config.league_reference" />
@@ -1355,6 +1385,7 @@ onBeforeUnmount(() => {
                 </tr></tbody>
               </table>
             </details>
+          <RosterMatchmaking v-if="selected?.config?.roster_source === 'league'" :key="selected.id" :run-id="selected.id" />
             <OpponentUsageChart :key="selected.id" :metrics="availableMetrics" @select-metric="chooseMetric" />
             <details v-if="pfspOpponents.length" class="pfsp-details">
               <summary>PFSP scores and sampling details</summary>

@@ -147,6 +147,7 @@ class JobManager:
                             "opponent_snapshot_every_updates"
                         ],
                         "opponent_pool_size": resolved["opponent_pool_size"],
+                        "opponent_pfsp_exponent": resolved["opponent_pfsp_exponent"],
                     }
                 }
             )
@@ -614,7 +615,8 @@ class JobManager:
 
         expected_roster = self._resolved_config_from_preview(preview)
         saved_roster = metadata.get("trainer_config", {})
-        for key, default in (("roster_source", "random"), ("league_team_probability", .75)):
+        from basketworld_jax.train.roster_pfsp import DEFAULTS as roster_pfsp_defaults
+        for key, default in (("roster_source", "random"), ("league_team_probability", .75), *roster_pfsp_defaults.items()):
             if saved_roster.get(key, default) != expected_roster.get(key, default):
                 raise RuntimeError(f"Resume roster configuration mismatch for {key}; create a new run to change it.")
         if expected_roster.get("roster_source", "random") == "league":
@@ -623,9 +625,14 @@ class JobManager:
             reference = {key: snapshot[key] for key in ("league_id", "version", "sha256")}
             if saved_roster.get("league_reference") != reference:
                 raise RuntimeError("Resume checkpoint league reference does not match the pinned snapshot.")
+        if expected_roster.get('roster_matchmaking', 'uniform') == 'pfsp':
+            if (metadata.get('opponent_pool_state') or {}).get('roster_pfsp_state') is None:
+                raise RuntimeError('Resume checkpoint lacks roster PFSP state. Start a new run to enable it.')
         saved_config = metadata.get("resolved_training_config")
         if isinstance(saved_config, dict):
             saved_config = dict(saved_config)
+            for key, default in roster_pfsp_defaults.items():
+                saved_config.setdefault(key, default)
             saved_config.setdefault("roster_source", "random")
             saved_config.setdefault("league_team_probability", 0.75)
             saved_config.setdefault("league_snapshot_path", "")
@@ -634,6 +641,7 @@ class JobManager:
             # Old checkpoints used recency; introducing opt-in PFSP must not
             # make unchanged legacy resumes fail the config comparison.
             saved_config.setdefault("opponent_pool_sampling", "recency")
+            saved_config.setdefault("opponent_pfsp_exponent", 1.0)
             saved_config.setdefault("opponent_pfsp_alpha", 0.5)
             saved_config.setdefault("opponent_pfsp_epsilon", 0.1)
             saved_config.setdefault("opponent_snapshot_every_updates", 0)

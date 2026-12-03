@@ -69,7 +69,7 @@ function normalizeTeam(teamKey, label) {
     : [];
   return {
     key: teamKey,
-    label,
+    label: team?.name || label,
     players,
     totals: team?.totals || {},
     score: count(team?.score),

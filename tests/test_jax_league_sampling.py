@@ -78,10 +78,10 @@ def test_source_frequencies_same_team_and_generation_distributions():
     s['sampling']['passing']['mean'] = 2.5
     s['sha256'] = snapshot_digest(s)
     pool = compile_league(s, jnp)
-    fields = [d.runtime_field for d in SKILLS] + ['rebound_skill_specialist', 'roster_rng', 'roster_ids', 'roster_counts', 'roster_seen']
+    fields = [d.runtime_field for d in SKILLS] + ['rebound_skill_specialist', 'roster_rng', 'roster_ids', 'roster_counts', 'roster_seen', 'roster_selection_probability', 'roster_assignment_update']
     State = namedtuple('State', fields)
-    state = State(*([jnp.zeros(6)]*len(SKILLS)), jnp.zeros(6), jnp.zeros(2,dtype=jnp.uint32), jnp.full(2,-1), jnp.zeros(3,dtype=jnp.int32), jnp.zeros(4,dtype=bool))
-    static = SimpleNamespace(league_pool=pool, league_team_probability=.75, offense_ids=jnp.arange(3), defense_ids=jnp.arange(3,6))
+    state = State(*([jnp.zeros(6)]*len(SKILLS)), jnp.zeros(6), jnp.zeros(2,dtype=jnp.uint32), jnp.full(2,-1), jnp.zeros(3,dtype=jnp.int32), jnp.zeros(4,dtype=bool), jnp.array(0.), jnp.array(0))
+    static = SimpleNamespace(roster_pfsp_probabilities=None, roster_update=None, training_player_mask=jnp.array([1,1,1,0,0,0]), league_pool=pool, league_team_probability=.75, offense_ids=jnp.arange(3), defense_ids=jnp.arange(3,6))
     sample = jax.jit(jax.vmap(lambda k: assign_rosters(static,state,k,state.roster_counts,state.roster_seen,jax,jnp)))
     out = sample(jax.random.split(jax.random.PRNGKey(87), 8192))
     proportions = np.asarray(out.roster_counts).mean(axis=0)

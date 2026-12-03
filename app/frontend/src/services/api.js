@@ -372,6 +372,22 @@ export async function renderGifFromPngs(frames, durations, stepDurationMs) {
     return response.blob();
 }
 
+export async function getTrainingLeagueRosters() {
+    const response = await fetch(`${API_BASE_URL}/api/training_league_rosters`);
+    if (!response.ok) throw new Error('Could not load the checkpoint’s training league.');
+    return response.json();
+}
+
+export async function loadLeagueRosters(payload) {
+    const response = await fetch(`${API_BASE_URL}/api/load_league_rosters`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Could not load league rosters.');
+    return data;
+}
+
 export async function startSelfPlay(options = null, fastMode = false) {
     const payload = options && typeof options === 'object'
         ? {

@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue';
+import { teamDisplayNames } from '../utils/teamIdentity';
 import { calculateTeamStrength } from '../utils/teamStrength';
 import { playerSurnameForId } from '../utils/playerIdentity';
 
@@ -10,12 +11,13 @@ const props = defineProps({
   playerDeterministic: { type: Boolean, default: true },
   opponentDeterministic: { type: Boolean, default: true },
 });
+const teamNames = computed(() => teamDisplayNames(props.gameState));
 const strength = computed(() => calculateTeamStrength(props.report, props.gameState, props));
 const signed = (value) => `${value > 0 ? '+' : ''}${value.toFixed(1)}`;
 const advantage = computed(() => {
   const value = strength.value.advantage;
   if (Math.abs(value) < 0.05) return 'Even skill matchup';
-  return `${value > 0 ? 'Blue' : 'Red'} skill advantage: +${Math.abs(value).toFixed(1)}`;
+  return `${value > 0 ? teamNames.value.team_a : teamNames.value.team_b} skill advantage: +${Math.abs(value).toFixed(1)}`;
 });
 </script>
 
@@ -25,8 +27,8 @@ const advantage = computed(() => {
     <p v-if="!strength.available" class="notice" role="status">{{ strength.reason }}</p>
     <template v-else>
       <div class="totals">
-        <div class="blue"><span>Blue</span><strong>{{ signed(strength.blue) }}</strong></div>
-        <div class="red"><span>Red</span><strong>{{ signed(strength.red) }}</strong></div>
+        <div class="blue"><span>{{ teamNames.team_a }}</span><strong>{{ signed(strength.blue) }}</strong></div>
+        <div class="red"><span>{{ teamNames.team_b }}</span><strong>{{ signed(strength.red) }}</strong></div>
         <div class="advantage"><strong>{{ advantage }}</strong><span>points per 100 possessions</span></div>
       </div>
       <p class="note">Sum of current players’ skill ratings, relative to the study’s average player profile. These are skill estimates, not a predicted score or win probability. Updates with the current roster.</p>
@@ -40,7 +42,7 @@ const advantage = computed(() => {
             <thead><tr><th>Team</th><th>Player</th><th>Skill rating</th><th>Skill contributions</th></tr></thead>
             <tbody>
               <tr v-for="player in strength.players" :key="player.id">
-                <td :class="player.team.toLowerCase()">{{ player.team }}</td>
+                <td :class="player.team.toLowerCase()">{{ player.team === 'Blue' ? teamNames.team_a : teamNames.team_b }}</td>
                 <td>#{{ player.id }} {{ playerDisplayNames[player.id] || playerSurnameForId(player.id) }}</td>
                 <td>{{ signed(player.rating) }}</td>
                 <td class="breakdown"><span v-for="skill in player.contributions" :key="skill.key">{{ skill.label }} {{ signed(skill.value) }}</span></td>

@@ -556,6 +556,8 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--opponent-pool-sampling", choices=("recency", "pfsp"), default="recency",
                         help="Opponent sampler: legacy recency or opt-in blended PFSP over all eligible checkpoints.")
+    parser.add_argument("--opponent-pfsp-exponent", type=float, default=1.0,
+                        help="Competitive checkpoint weighting exponent: 1 preserves existing behavior; larger values favor closer matchups. Hard-opponent weighting is unchanged. Must be finite and positive.")
     parser.add_argument("--opponent-pfsp-alpha", type=float, default=0.5,
                         help="PFSP blend in [0,1]: 0 favors even matches; 1 favors hard opponents.")
     parser.add_argument("--opponent-pfsp-epsilon", type=float, default=0.1,

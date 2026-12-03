@@ -38,6 +38,7 @@ from app.backend.schemas import (
     ActionRequest,
     InitGameRequest,
     ListPoliciesRequest,
+    LoadLeagueRostersRequest,
     ReboundPreviewRequest,
     SetMultiPossessionLimitRequest,
     StartSelfPlayRequest,
@@ -1317,6 +1318,37 @@ def prepare_fast_self_play():
         raise HTTPException(status_code=500, detail=f"Fast Mode preparation failed: {err}")
 
 
+def _restarted_game_response(runtime):
+    game_state.env = runtime.environment
+    game_state.user_team = runtime.user_team
+    game_state.obs = runtime.observation_dict(observer_is_offense=runtime.user_team_is_a)
+    game_state.prev_obs = None
+    game_state.self_play_active = False
+    game_state.counterfactual_snapshot = None
+    game_state.frames = []
+    game_state.reward_history = []
+    game_state.episode_rewards = {"offense": 0.0, "defense": 0.0}
+    game_state.actions_log = []
+    game_state.episode_states = []
+    game_state.replay_session_id = None
+    game_state.phi_log = []
+    game_state.selector_segment_index = 0
+    game_state.selector_last_boundary_reason = None
+    runtime._capture_turn_start(game_state)
+    state = runtime.get_full_game_state(
+        game_state,
+        include_policy_probs=True,
+        include_action_values=True,
+        include_state_values=True,
+    )
+    game_state.episode_states.append(dict(state))
+    return {
+        "status": "success",
+        "state": state,
+        "fast_kernel": runtime.fast_kernel_status(),
+    }
+
+
 @router.post("/api/set_multi_possession_limit")
 def set_multi_possession_limit(request: SetMultiPossessionLimitRequest):
     """Restart a continuous dev game at a new cap without reloading its policy."""
@@ -1347,34 +1379,7 @@ def set_multi_possession_limit(request: SetMultiPossessionLimitRequest):
                 ),
             )
         runtime.reset()
-        game_state.env = runtime.environment
-        game_state.user_team = runtime.user_team
-        game_state.obs = runtime.observation_dict(observer_is_offense=runtime.user_team_is_a)
-        game_state.prev_obs = None
-        game_state.self_play_active = False
-        game_state.counterfactual_snapshot = None
-        game_state.frames = []
-        game_state.reward_history = []
-        game_state.episode_rewards = {"offense": 0.0, "defense": 0.0}
-        game_state.actions_log = []
-        game_state.episode_states = []
-        game_state.replay_session_id = None
-        game_state.phi_log = []
-        game_state.selector_segment_index = 0
-        game_state.selector_last_boundary_reason = None
-        runtime._capture_turn_start(game_state)
-        state = runtime.get_full_game_state(
-            game_state,
-            include_policy_probs=True,
-            include_action_values=True,
-            include_state_values=True,
-        )
-        game_state.episode_states.append(dict(state))
-        return {
-            "status": "success",
-            "state": state,
-            "fast_kernel": runtime.fast_kernel_status(),
-        }
+        return _restarted_game_response(runtime)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
     except Exception as err:
@@ -1382,6 +1387,41 @@ def set_multi_possession_limit(request: SetMultiPossessionLimitRequest):
 
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Could not restart multi-possession game: {err}") from err
+
+
+@router.get("/api/training_league_rosters")
+def training_league_rosters():
+    from app.backend.league_rosters import league_catalog
+    if game_state.jax_runtime is None:
+        return {"available": False, "reason": "Load a checkpoint first."}
+    return league_catalog(game_state)
+
+
+@router.post("/api/load_league_rosters")
+def load_league_rosters(request: LoadLeagueRostersRequest):
+    from app.backend.league_rosters import prepare_rosters, training_league
+    runtime = game_state.jax_runtime
+    if runtime is None:
+        raise HTTPException(status_code=400, detail="Load a JAX checkpoint first.")
+    with runtime._episode_lock:
+        if (request.run_id != game_state.run_id
+                or request.policy_name != game_state.unified_policy_key):
+            raise HTTPException(status_code=409, detail="The loaded checkpoint changed. Select its rosters again.")
+        try:
+            updates, identity = None, {}
+            if request.player_roster_id is not None or request.opponent_roster_id is not None:
+                snapshot = training_league(game_state)
+                if request.league_sha256 != snapshot['sha256']:
+                    raise ValueError('The league version changed. Select its rosters again.')
+                updates, identity = prepare_rosters(
+                    runtime, snapshot, request.player_roster_id, request.opponent_roster_id,
+                )
+            runtime.league_roster_updates = updates
+            runtime.league_roster_identity = identity
+            runtime.reset()
+            return _restarted_game_response(runtime)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.post("/api/start_self_play")

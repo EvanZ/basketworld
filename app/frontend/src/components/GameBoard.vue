@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
+import { computed, ref, watch, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue';
 import { getShotProbability, getPassStealProbabilities, renderGifFromPngs } from '@/services/api';
 import { captureBoardPng, captureBoardPngBlob } from '@/utils/boardCapture';
 import { actionAnimationTiming, hexDistance } from '@/utils/actionAnimationTiming';
@@ -15,9 +15,23 @@ import { resolveRenderableState } from '@/utils/renderableState';
 import { stableBoardViewBox } from '@/utils/boardViewBox';
 import { resolveEpisodeSkillMetadata } from '@/utils/episodeSkillMetadata';
 import { clockPresentation } from '@/utils/gameClockPresentation';
+import { teamDisplayNames } from '@/utils/teamIdentity';
+import { buildPolicyLabels } from '@/three/policyOverlay';
 import basketworldLogo from '@/assets/basketworld-logo.jpg';
 
+const ThreeCourt = defineAsyncComponent(() => import('./ThreeCourt.vue'));
+const threeCourtRef = ref(null);
+const boardRootRef = ref(null);
+const courtView = ref('2d');
+const threeLoaded = ref(false);
+const threeError = ref('');
+watch(courtView, (view) => { if (view === '3d') threeLoaded.value = true; });
 const props = defineProps({
+  allow3d: { type: Boolean, default: false },
+  animationPaused: { type: Boolean, default: false },
+  animationDuration: { type: Number, default: 900 },
+  captureProgress: { type: Number, default: 1 },
+  captureTimeMs: { type: Number, default: null },
   gameHistory: {
     type: Array,
     required: true,
@@ -323,6 +337,8 @@ function getPlayerOwner(gameState, playerId) {
   if (aiIds.has(playerId)) return 'ai';
   return null;
 }
+
+const teamNames = computed(() => teamDisplayNames(currentGameState.value));
 
 function getPlayerDisplayName(playerId) {
   const id = Number(playerId);
@@ -760,6 +776,11 @@ function togglePolicyVisibility(playerId) {
   policyVisibility.value = next;
 }
 
+function onThreePlayerSelect(playerId) {
+  togglePolicyVisibility(playerId);
+  emit('update:activePlayerId', playerId);
+}
+
 function showPoliciesForAllPlayers() {
   const positions = currentGameState.value?.positions;
   if (!positions || positions.length === 0) {
@@ -894,6 +915,13 @@ const currentGameState = computed(() => {
   return cloned;
 });
 
+// Analysis and placement tools continue to use their existing 2D surface.
+const threeActive = computed(() => props.allow3d && courtView.value === '3d'
+  && Boolean(currentGameState.value) && !props.placementMode && !props.hidePlayers && !props.playbookOverlay && !threeError.value);
+function handleThreeError(error) {
+  threeError.value = error?.message || '3D graphics are unavailable';
+}
+
 const episodeSkillMetadata = computed(() => resolveEpisodeSkillMetadata(
   currentGameState.value,
   props.gameHistory,
@@ -928,7 +956,7 @@ function showPlayCallBadge(state, intentIndex) {
   playCallBadge.value = {
     key: `play-call-${serial}`,
     team,
-    teamLabel: team === 'player' ? 'Player Play' : (team === 'ai' ? 'AI Play' : 'Offense Play'),
+    teamLabel: team === 'player' ? `${teamNames.value.player} Play` : (team === 'ai' ? `${teamNames.value.ai} Play` : 'Offense Play'),
     name: playCallName(state, intentIndex),
   };
   playCallBadgeTimeout = setTimeout(() => {
@@ -2365,8 +2393,8 @@ const endGameResultText = computed(() => {
   const state = currentGameState.value;
   const playerScore = Number(state?.user_score ?? 0);
   const aiScore = Number(state?.ai_score ?? 0);
-  if (playerScore > aiScore) return 'Blue Wins';
-  if (aiScore > playerScore) return 'Red Wins';
+  if (playerScore > aiScore) return `${currentGameState.value?.league_rosters?.teams ? teamNames.value.player : 'Blue'} Wins`;
+  if (aiScore > playerScore) return `${currentGameState.value?.league_rosters?.teams ? teamNames.value.ai : 'Red'} Wins`;
   return 'Tie Game';
 });
 const shotClockMax = computed(() => {
@@ -2748,6 +2776,11 @@ const ballHandlerShotProb = computed(() => {
 // Backend-calculated conditional make probability for the ball handler (pressure-adjusted)
 const ballHandlerMakeProb = ref(null);
 const ballHandlerBaseProb = ref(null);
+const threePolicyLabels = computed(() => buildPolicyLabels({
+  state: currentGameState.value, probabilities: policyProbsForDisplay.value,
+  visibleIds: [...policyVisibility.value], makeProbability: ballHandlerMakeProb.value,
+  showShotValues: showValueAnnotations.value, names: props.playerDisplayNames, numbers: props.playerJerseyNumbers,
+}));
 const DEFENDER_PRESSURE_SHAKE_EPS = 0.001;
 const OFFENSE_SHELL_LOW = [17, 60, 131];
 const OFFENSE_SHELL_HIGH = [30, 192, 30];
@@ -4630,18 +4663,37 @@ async function downloadBoardAsImage() {
 }
 
 // PNG downloads and both GIF workflows capture the same live board DOM.
-async function renderStateToPng(options = {}) {
-  return captureBoardPng(svgRef.value?.parentElement, options);
+async function captureCurrentBoard(capture, options) {
+  if (courtView.value === '3d' && threeError.value) throw new Error(threeError.value);
+  let restoreResolution;
+  const captureThree = threeActive.value;
+  if (captureThree) {
+    if (!threeCourtRef.value) throw new Error('3D court is still loading');
+    const width = boardRootRef.value.getBoundingClientRect().width;
+    restoreResolution = threeCourtRef.value.prepareCapture({
+      pixelRatio: options.width ? Number(options.width) / width : (options.scale || 2),
+    });
+  }
+  try {
+    const result = await capture(boardRootRef.value, options);
+    if (captureThree && !threeActive.value) throw new Error('3D renderer became unavailable during capture');
+    return result;
+  }
+  finally { restoreResolution?.(); }
 }
-
+async function renderStateToPng(options = {}) {
+  return captureCurrentBoard(captureBoardPng, options);
+}
 async function renderStateToPngBlob(options = {}) {
-  return captureBoardPngBlob(svgRef.value?.parentElement, options);
+  return captureCurrentBoard(captureBoardPngBlob, options);
 }
 
 // Expose method to parent component
 defineExpose({
   renderStateToPng,
   renderStateToPngBlob,
+  isThreeActive: () => threeActive.value,
+  getPresentationSnapshot: () => threeCourtRef.value?.snapshot(),
 });
 
 onBeforeUnmount(() => {
@@ -4663,15 +4715,22 @@ onBeforeUnmount(() => {
 
 <template>
   <div
+    ref="boardRootRef"
     class="game-board-container"
     :class="{
       'no-move-transitions': disableTransitions,
       'minimal-chrome': minimalChrome,
       'multi-possession-board': !!multiPossessionScoreboard,
       'game-clock-board': !!multiPossessionScoreboard?.gameClockMode,
+      'three-active': threeActive,
     }"
   >
     <div class="board-toolbar">
+      <label v-if="allow3d" class="court-view-picker">Court
+        <select v-model="courtView" :disabled="disableTransitions" aria-label="Court view">
+          <option value="2d">2D</option><option value="3d">3D</option>
+        </select>
+      </label>
       <div class="download-menu" ref="downloadMenuRef">
         <button
           class="download-button"
@@ -4704,7 +4763,7 @@ onBeforeUnmount(() => {
           @click="emit('toggle-player-ai')"
         >
           <font-awesome-icon :icon="playerAi ? ['fas','toggle-on'] : ['fas','toggle-off']" />
-          <span class="toggle-label">Player AI</span>
+          <span class="toggle-label">{{ teamNames.player }} AI</span>
         </button>
         <button
           class="toggle-btn board-toggle-btn"
@@ -4712,14 +4771,14 @@ onBeforeUnmount(() => {
           @click="emit('toggle-player-deterministic')"
         >
           <font-awesome-icon :icon="playerDeterministic ? ['fas','toggle-on'] : ['fas','toggle-off']" />
-          <span class="toggle-label">Player Deterministic</span>
+          <span class="toggle-label">{{ teamNames.player }} Deterministic</span>
         </button>
         <button
           class="toggle-btn board-toggle-btn"
           @click="emit('toggle-opponent-deterministic')"
         >
           <font-awesome-icon :icon="opponentDeterministic ? ['fas','toggle-on'] : ['fas','toggle-off']" />
-          <span class="toggle-label">Opponent Deterministic</span>
+          <span class="toggle-label">{{ currentGameState?.league_rosters?.teams ? teamNames.ai : 'Opponent' }} Deterministic</span>
         </button>
         <button
           class="toggle-btn board-toggle-btn"
@@ -4736,7 +4795,7 @@ onBeforeUnmount(() => {
           @click="emit('toggle-show-opponent-actions')"
         >
           <font-awesome-icon :icon="showOpponentActions ? ['fas','toggle-on'] : ['fas','toggle-off']" />
-          <span class="toggle-label">Show Opponent Actions</span>
+          <span class="toggle-label">Show {{ currentGameState?.league_rosters?.teams ? teamNames.ai : 'Opponent' }} Actions</span>
         </button>
         <button
           class="toggle-btn board-toggle-btn"
@@ -4807,7 +4866,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <svg class="board-svg" :viewBox="viewBox" preserveAspectRatio="xMidYMid meet" ref="svgRef">
+    <p v-if="threeError && courtView === '3d'" class="three-court-notice" role="status">{{ threeError }} Showing 2D. Select 2D to export or reload to retry graphics.</p>
+    <p v-else-if="courtView === '3d' && !threeActive" class="three-court-notice">This analysis or placement tool uses the 2D court. Your 3D view returns when you leave it.</p>
+    <ThreeCourt v-if="allow3d && threeLoaded && !threeError" v-show="threeActive"
+      ref="threeCourtRef" :history="gameHistory" :active="threeActive" :paused="animationPaused"
+      :duration="animationDuration" :capture-mode="disableTransitions" :capture-progress="captureProgress" :capture-time-ms="captureTimeMs"
+      :names="playerDisplayNames" :numbers="playerJerseyNumbers" :active-player-id="activePlayerId"
+      :policy-labels="threePolicyLabels"
+      @select="onThreePlayerSelect" @error="handleThreeError" />
+    <svg v-show="!threeActive" class="board-svg" :viewBox="viewBox" preserveAspectRatio="xMidYMid meet" ref="svgRef">
       <defs>
         <g id="basketball-glyph">
           <circle r="1" class="basketball-glyph-fill" />
@@ -5385,7 +5452,7 @@ onBeforeUnmount(() => {
               text-anchor="middle"
               class="player-name-text"
               style="pointer-events: none;"
-            >{{ getPlayerDisplayName(player.id) }}</text>
+            >{{ getPlayerDisplayName(player.id).split(/\s+/).at(-1) }}</text>
             <text
               v-if="minimalChrome"
               :x="(draggedPlayerId === player.id ? draggedPlayerPos.x : player.x) - (HEX_RADIUS * 0.6)"
@@ -6092,11 +6159,11 @@ onBeforeUnmount(() => {
         <span
           class="score-possession-light"
           :class="{ lit: multiPossessionScoreboard.userHasPossession }"
-          :title="multiPossessionScoreboard.userHasPossession ? 'Player has possession' : 'Player is defending'"
+          :title="multiPossessionScoreboard.userHasPossession ? `${teamNames.player.trim().split(/\s+/).at(-1)} has possession` : `${teamNames.player.trim().split(/\s+/).at(-1)} is defending`"
           aria-hidden="true"
         ></span>
         <div class="score-side-main">
-          <span class="score-team">Player</span>
+          <span class="score-team">{{ teamNames.player.trim().split(/\s+/).at(-1) }}</span>
           <span class="score-digits">{{ multiPossessionScoreboard.userScore }}</span>
           <span class="score-lane-meter" :title="multiPossessionScoreboard.userLane.title">
             <span
@@ -6164,8 +6231,8 @@ onBeforeUnmount(() => {
             · {{ multiPossessionScoreboard.overtimePossessionsCompleted }}/2 possessions
           </template>
           <template v-else>
-            PL {{ multiPossessionScoreboard.userCompletedPossessions }}/{{ multiPossessionScoreboard.possessionLimit }}
-            · AI {{ multiPossessionScoreboard.aiCompletedPossessions }}/{{ multiPossessionScoreboard.possessionLimit }} possessions
+            {{ teamNames.player.trim().split(/\s+/).at(-1) }} {{ multiPossessionScoreboard.userCompletedPossessions }}/{{ multiPossessionScoreboard.possessionLimit }}
+            · {{ teamNames.ai.trim().split(/\s+/).at(-1) }} {{ multiPossessionScoreboard.aiCompletedPossessions }}/{{ multiPossessionScoreboard.possessionLimit }} possessions
           </template>
         </span>
       </div>
@@ -6177,7 +6244,7 @@ onBeforeUnmount(() => {
         }"
       >
         <div class="score-side-main">
-          <span class="score-team">AI</span>
+          <span class="score-team">{{ teamNames.ai.trim().split(/\s+/).at(-1) }}</span>
           <span class="score-digits">{{ multiPossessionScoreboard.aiScore }}</span>
           <span class="score-lane-meter" :title="multiPossessionScoreboard.aiLane.title">
             <span
@@ -6191,7 +6258,7 @@ onBeforeUnmount(() => {
         <span
           class="score-possession-light"
           :class="{ lit: multiPossessionScoreboard.aiHasPossession }"
-          :title="multiPossessionScoreboard.aiHasPossession ? 'AI has possession' : 'AI is defending'"
+          :title="multiPossessionScoreboard.aiHasPossession ? `${teamNames.ai.trim().split(/\s+/).at(-1)} has possession` : `${teamNames.ai.trim().split(/\s+/).at(-1)} is defending`"
           aria-hidden="true"
         ></span>
       </div>
@@ -6698,6 +6765,10 @@ onBeforeUnmount(() => {
 }
 
 .score-team {
+  max-width: 12em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
   color: rgba(248, 250, 252, 0.95);
   font-size: max(10px, 0.72em);
   letter-spacing: 0.08em;
@@ -6845,6 +6916,11 @@ onBeforeUnmount(() => {
 }
 
 .score-possession-count {
+  max-width: 18em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  line-height: 1.35;
   margin-top: 0.6em;
   color: rgba(226, 232, 240, 0.68);
   font-size: max(9px, 0.55em);
@@ -8231,4 +8307,15 @@ onBeforeUnmount(() => {
   0%, 100% { transform: translateY(0); }
   35% { transform: translateY(-12px); }
 }
+</style>
+
+<style scoped>
+.court-view-picker { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.court-view-picker select { padding: 4px 8px; border-radius: 5px; }
+.game-board-container.three-active { min-width: 0; }
+@container (max-width: 430px) {
+  .three-active .board-brand-logo-frame { display: none; }
+  .three-active .game-scoreboard { font-size: 11px; min-width: 0; }
+}
+.three-court-notice { padding: 8px; font-size: 12px; color: #ba6827; }
 </style>

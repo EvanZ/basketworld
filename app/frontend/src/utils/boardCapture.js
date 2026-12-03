@@ -5,6 +5,7 @@ import scoreboardFontUrl from 'dseg/fonts/DSEG7-Classic/DSEG7Classic-Regular.wof
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let embeddedFontPromise;
+const embeddedImages = new Map();
 
 function asDataUrl(blob) {
   return new Promise((resolve, reject) => {
@@ -44,6 +45,9 @@ function inlineStyles(source, target) {
   }
   target.style.animation = 'none';
   target.style.transition = 'none';
+  // The inactive SVG can contain thousands of analysis nodes. It contributes
+  // no pixels to a 3D export, so do not resolve styles for its whole subtree.
+  if (style.display === 'none') { target.replaceChildren(); return; }
   for (let index = 0; index < source.children.length; index += 1) {
     inlineStyles(source.children[index], target.children[index]);
   }
@@ -55,9 +59,15 @@ async function renderBoardToCanvas(board, { scale = 2, width: targetWidth } = {}
   const fontCss = await embeddedFontCss();
   const boardRect = board.getBoundingClientRect();
   if (!(boardRect.width > 0 && boardRect.height > 0)) throw new Error('Game board has no visible dimensions');
+  // 3D settings live below the canvas. Crop at the court instead of exporting
+  // an empty area the size of an expanded (hidden) appearance editor.
+  const courtRect = board.querySelector('.three-court-canvas')?.getBoundingClientRect();
+  const captureRect = courtRect?.width > 0 && courtRect?.height > 0
+    ? { left: boardRect.left, right: boardRect.right, top: boardRect.top, bottom: courtRect.bottom }
+    : boardRect;
   // At narrow widths, the live scoreboard/legacy clock can extend beyond the
   // court container. Include their actual bounds without reflowing the board.
-  const bounds = [boardRect, ...Array.from(board.querySelectorAll(
+  const bounds = [captureRect, ...Array.from(board.querySelectorAll(
     '.game-scoreboard, .shot-clock-wrapper, .clearance-required-banner, .shot-attempt-banner, .fast-mode-warming-banner',
   ), (node) => node.getBoundingClientRect()).filter((rect) => rect.width > 0 && rect.height > 0)];
   const left = Math.min(...bounds.map((rect) => rect.left));
@@ -75,13 +85,36 @@ async function renderBoardToCanvas(board, { scale = 2, width: targetWidth } = {}
 
   const clone = board.cloneNode(true);
   inlineStyles(board, clone);
+  const sourceImages = [...board.querySelectorAll('img')];
+  await Promise.all([...clone.querySelectorAll('img')].map(async (target) => {
+    const source = sourceImages.find((node) => node.getAttribute('src') === target.getAttribute('src'));
+    const url = source?.currentSrc || source?.src;
+    if (!url || url.startsWith('data:')) return;
+    if (!embeddedImages.has(url)) embeddedImages.set(url, fetch(url).then((response) => {
+      if (!response.ok) throw new Error(`Cannot capture board image: ${response.status}`);
+      return response.blob();
+    }).then(asDataUrl).catch((error) => { embeddedImages.delete(url); throw error; }));
+    target.src = await embeddedImages.get(url);
+  }));
+  // A cloned WebGL canvas has an empty drawing buffer. Freeze its rendered
+  // pixels into an image before serializing the surrounding DOM/scoreboard.
+  const canvases = board.querySelectorAll('canvas');
+  clone.querySelectorAll('canvas').forEach((target, index) => {
+    const source = canvases[index];
+    if (!source.getBoundingClientRect().width) return;
+    const image = document.createElement('img');
+    image.src = source.toDataURL('image/png');
+    image.style.cssText = target.style.cssText;
+    image.width = source.width; image.height = source.height;
+    target.replaceWith(image);
+  });
   Object.assign(clone.style, {
     margin: '0', position: 'relative', top: '0', left: '0',
     transform: `translate(${boardRect.left - left}px, ${boardRect.top - top}px)`,
     width: `${boardRect.width}px`, height: `${boardRect.height}px`,
   });
   // Keep the measured layout but omit interactive export/turn controls.
-  clone.querySelectorAll('.board-toolbar, .shot-clock-controls').forEach((node) => {
+  clone.querySelectorAll('.board-toolbar, .shot-clock-controls, [data-capture-hide]').forEach((node) => {
     node.style.opacity = '0';
   });
 

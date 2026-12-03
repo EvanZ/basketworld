@@ -1,0 +1,66 @@
+<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>3D court integration fixture</title></head>
+<body><div id="app"></div><script type="module">
+import { createApp, h, ref, computed, nextTick } from 'vue';
+import GameBoard from '/src/components/GameBoard.vue';
+import { createEpisodeExport } from '/src/utils/episodeExport.js';
+import '/src/assets/main.css';
+import { initial, fixture } from './three-fixtures.js';
+createApp({setup(){
+ const history=ref([initial]), board=ref(null), capture=ref(false), progress=ref(1), paused=ref(false), captureTime=ref(null);
+ const names={0:'Alex Mitchell',1:'Devin Brooks',2:'Jay Reed',3:'Marcus Hayes',4:'Sam Carter',5:'Ed Davis',6:'J Wilson',7:'Ty Morgan'};
+ const numbers={0:7,1:23,2:11,3:32,4:4,5:15,6:21,7:9};
+ // Match App.vue: roster labels are recomputed whenever the game state changes.
+ const liveNames=computed(()=>Object.fromEntries(history.value.at(-1)?.positions.map((_,id)=>[id,history.value.at(-1)?.league_rosters?.players?.[id]?.name || names[id]]) || []));
+ const liveNumbers=computed(()=>Object.fromEntries(Object.keys(liveNames.value).map(id=>[id,history.value.at(-1)?.league_rosters?.players?.[id]?.jersey_number ?? numbers[id]])));
+ const duration=ref(900);
+ const policies=ref(null),manual=ref(false);
+ window.threeTest={
+  fixture,
+  async load(states){history.value=states;await nextTick();},
+  async set(kind,n=8){history.value=fixture(kind,n);await nextTick();},
+  async advance(t,ms=null){capture.value=true;progress.value=t;captureTime.value=ms;await nextTick();},
+  async capture(t,ms=null,width=960){capture.value=true;progress.value=t;captureTime.value=ms;await nextTick();return board.value.renderStateToPng({width});},
+  async live(){capture.value=false;history.value=[initial];await nextTick();history.value.push(fixture('move')[1]);await nextTick();},
+  async appendMove(){
+    const previous=JSON.parse(JSON.stringify(history.value.at(-1)));
+    history.value.push({...previous,positions:previous.positions.map(([q,r])=>[q+1,r]),last_action_results:{pre_action_positions:previous.positions,pre_action_ball_holder:previous.ball_holder}});
+    await nextTick();
+  },
+  async clear(){history.value=[];await nextTick();},
+  async pause(v){paused.value=v;await nextTick();},
+  async duration(ms){duration.value=ms;await nextTick();},
+  async diagnostics({live=null,recorded=null,make=null,mask=null,replay=false}={}){
+    policies.value=live;manual.value=replay;
+    history.value=[{...history.value.at(-1),policy_probabilities:recorded,ball_handler_shot_probability:make,action_mask:mask}];
+    await nextTick();
+  },
+  state(){return {history:JSON.stringify(history.value),snapshot:board.value.getPresentationSnapshot()};},
+  async export(format){
+   const writer=await createEpisodeExport('',format,fetch,{includeAudio:format==='mp4',audioVolume:.2});let frames=[],index=0;
+   try {
+    capture.value=true;
+    for(const kind of (format==='gif'?['pass','block']:['move','pass','shot','layup','dunk','block','rebound','steal'])){
+      history.value=fixture(kind);await nextTick();
+      const count=format==='gif'?6:16;
+      for(let i=0;i<count;i++){
+        if(!board.value.isThreeActive())throw new Error('3D view changed during fixture export');
+        progress.value=i/(count-1);await nextTick();
+        const png=await board.value.renderStateToPngBlob({width:640});frames.push({index:index++,png,duration:.06});
+        if(frames.length===8){await writer.appendBatch(frames);frames=[];}
+      }
+    }
+    if(frames.length)await writer.appendBatch(frames);
+    return await writer.finish();
+   } finally {await writer.abort();capture.value=false;await nextTick();}
+  },
+ };
+ return()=>h('main',{style:'width:min(100%,980px);margin:auto;padding:12px'},[
+  h('h1','3D court · recorded-event fixtures'),
+  h('p','Isolated presentation test. No live game or training requests.'),
+  ...['move','pass','shot','layup','dunk','block','rebound','steal'].map(kind=>h('button',{onClick:()=>window.threeTest.set(kind)},kind)),
+  h(GameBoard,{ref:board,gameHistory:history.value,allow3d:true,disableBackendValueFetches:true,showGhostTrails:false,
+    policyProbabilities:policies.value,isManualStepping:manual.value,
+    playerDisplayNames:liveNames.value,playerJerseyNumbers:liveNumbers.value,animationDuration:duration.value,animationPaused:paused.value,disableTransitions:capture.value,captureProgress:progress.value,captureTimeMs:captureTime.value}),
+ ]);
+}}).component('font-awesome-icon',{render:()=>null}).mount('#app');
+</script></body></html>

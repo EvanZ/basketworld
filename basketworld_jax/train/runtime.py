@@ -1,4 +1,5 @@
 from __future__ import annotations
+from basketworld_jax.roster_sampling import roster_transition
 
 from basketworld_jax.block_metrics import (
     empty_block_metric_state, advance_block_metrics, summarize_block_metrics,
@@ -325,11 +326,12 @@ def training_player_ids_from_static(static) -> np.ndarray:
 def _concatenate_namedtuple_batch(items, jnp, *, axis: int):
     if not items:
         raise ValueError("At least one item is required.")
-    return type(items[0])(
-        *(
-            jnp.concatenate([getattr(item, field) for item in items], axis=axis)
-            for field in items[0]._fields
-        )
+    from jax import tree_util
+
+    # Optional diagnostics are pytrees (or None), while their leaves share
+    # the same batch axis as the surrounding trajectory/state.
+    return tree_util.tree_map(
+        lambda *arrays: jnp.concatenate(arrays, axis=axis), *items
     )
 
 
@@ -1727,6 +1729,7 @@ def build_compiled_rollout_runner(
                 jnp.zeros_like(env_out.done.astype(jnp.int8)),
             )
             transition = TrajectoryBatch(
+                roster_diagnostics=roster_transition(static, policy_state, reset_state, reset_done, jnp.zeros_like(active_step), active_step, jnp),
                 shot_defense_diagnostics=build_shot_defense_diagnostics(static, env_out, active_step, jnp),
                 pressure_diagnostics=build_pressure_diagnostics(static, policy_state, active_step, jnp),
                 **_terminal_scoring_diagnostics(static, env_out.state, jnp),
@@ -2219,14 +2222,14 @@ def build_compiled_frozen_opponent_rollout_runner(
                 jnp=jnp,
             )
             reset_keys = jax.random.split(reset_key, initial_state.positions.shape[0])
-            reset_state = reset_batch_minimal(static, reset_keys, jax, jnp, roster_state=env_out.state)
-            reset_done = env_out.done & (~jnp.asarray(single_episode_rollout).astype(jnp.bool_))
-            next_state = replace_done_states(env_out.state, reset_state, reset_done, jnp)
             next_opponent_deterministic_episode_sample = jax.random.bernoulli(
                 opponent_det_key,
                 opponent_deterministic_episode_prob,
                 (batch_size,),
             )
+            reset_state = reset_batch_minimal(static, reset_keys, jax, jnp, roster_state=env_out.state, opponent_modes=next_opponent_deterministic_episode_sample)
+            reset_done = env_out.done & (~jnp.asarray(single_episode_rollout).astype(jnp.bool_))
+            next_state = replace_done_states(env_out.state, reset_state, reset_done, jnp)
             # PFSP distributions are conditional on the mode pinned for the
             # NEXT game. A one-dimensional legacy distribution is unchanged.
             sampled_assignment = sample_pinned_opponent_assignment(
@@ -2286,6 +2289,7 @@ def build_compiled_frozen_opponent_rollout_runner(
                 jnp.zeros_like(env_out.done.astype(jnp.int8)),
             )
             transition = TrajectoryBatch(
+                roster_diagnostics=roster_transition(static, policy_state, reset_state, reset_done, next_opponent_deterministic_episode_sample, active_step, jnp),
                 shot_defense_diagnostics=build_shot_defense_diagnostics(static, env_out, active_step, jnp),
                 pressure_diagnostics=build_pressure_diagnostics(static, policy_state, active_step, jnp),
                 **_terminal_scoring_diagnostics(static, env_out.state, jnp),
@@ -2810,14 +2814,14 @@ def build_compiled_grouped_opponent_rollout_runner(
                 jnp=jnp,
             )
             reset_keys = jax.random.split(reset_key, initial_state.positions.shape[0])
-            reset_state = reset_batch_minimal(static, reset_keys, jax, jnp, roster_state=env_out.state)
-            reset_done = env_out.done & (~jnp.asarray(single_episode_rollout).astype(jnp.bool_))
-            next_state = replace_done_states(env_out.state, reset_state, reset_done, jnp)
             next_opponent_deterministic_episode_sample = jax.random.bernoulli(
                 opponent_det_key,
                 opponent_deterministic_episode_prob,
                 (batch_size,),
             )
+            reset_state = reset_batch_minimal(static, reset_keys, jax, jnp, roster_state=env_out.state, opponent_modes=next_opponent_deterministic_episode_sample)
+            reset_done = env_out.done & (~jnp.asarray(single_episode_rollout).astype(jnp.bool_))
+            next_state = replace_done_states(env_out.state, reset_state, reset_done, jnp)
             next_opponent_deterministic_episode = jnp.where(
                 reset_done,
                 next_opponent_deterministic_episode_sample,
@@ -2865,6 +2869,7 @@ def build_compiled_grouped_opponent_rollout_runner(
                 jnp.zeros_like(env_out.done.astype(jnp.int8)),
             )
             transition = TrajectoryBatch(
+                roster_diagnostics=roster_transition(static, policy_state, reset_state, reset_done, next_opponent_deterministic_episode_sample, active_step, jnp),
                 shot_defense_diagnostics=build_shot_defense_diagnostics(static, env_out, active_step, jnp),
                 pressure_diagnostics=build_pressure_diagnostics(static, policy_state, active_step, jnp),
                 **_terminal_scoring_diagnostics(static, env_out.state, jnp),

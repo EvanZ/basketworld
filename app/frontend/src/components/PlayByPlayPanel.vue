@@ -1,5 +1,42 @@
 <script setup>
-defineProps({ rows: { type: Array, default: () => [] } });
+import { computed, onBeforeUnmount, ref } from 'vue';
+import { teamDisplayNames } from '../utils/teamIdentity';
+const props = defineProps({ rows: { type: Array, default: () => [] }, gameState: { type: Object, default: null } });
+const teamNames = computed(() => teamDisplayNames(props.gameState));
+const copyStatus = ref('');
+const copying = ref(false);
+let copyStatusTimer;
+
+function teamNickname(team) {
+  const name = team === 'Team A' ? teamNames.value.team_a : team === 'Team B' ? teamNames.value.team_b : team;
+  return String(name || '').trim().split(/\s+/).at(-1);
+}
+
+function markdownCell(value) {
+  return String(value ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, '<br>');
+}
+
+async function copyMarkdown() {
+  if (!props.rows.length || copying.value) return;
+  clearTimeout(copyStatusTimer);
+  copyStatus.value = '';
+  copying.value = true;
+  const lines = props.rows.map(row => [
+    [row.period, row.clock].filter(Boolean).join(' '), row.score, teamNickname(row.team), row.event,
+  ].map(markdownCell).join(' | '));
+  const markdown = ['| Clock | Score | Team | Event |', '| --- | --- | --- | --- |', ...lines.map(line => `| ${line} |`)].join('\n');
+  try {
+    await navigator.clipboard.writeText(markdown);
+    copyStatus.value = 'Copied!';
+  } catch {
+    copyStatus.value = 'Could not copy. Please try again.';
+  } finally {
+    copying.value = false;
+    copyStatusTimer = setTimeout(() => { copyStatus.value = ''; }, 3000);
+  }
+}
+
+onBeforeUnmount(() => clearTimeout(copyStatusTimer));
 </script>
 
 <template>
@@ -7,16 +44,22 @@ defineProps({ rows: { type: Array, default: () => [] } });
     <header>
       <h3 id="dev-play-by-play-title">Play-By-Play</h3>
       <span>Newest first · Latest 240 events</span>
+      <div class="copy-controls">
+        <span role="status" aria-live="polite">{{ copyStatus }}</span>
+        <button type="button" :disabled="!rows.length || copying" @click="copyMarkdown" title="Copy the listed events as a Markdown table">
+          {{ copying ? 'Copying…' : 'Copy Markdown' }}
+        </button>
+      </div>
     </header>
     <div class="event-scroll" tabindex="0" aria-label="Play-by-play events">
       <table>
-        <thead><tr><th>Clock</th><th>Score<br /><small>Blue–Red</small></th><th>Team</th><th>Event</th></tr></thead>
+        <thead><tr><th>Clock</th><th>Score</th><th>Team</th><th>Event</th></tr></thead>
         <tbody>
           <tr v-if="!rows.length"><td colspan="4" class="empty">No events yet. Shots, blocks, turnovers, steals, and violations will appear here.</td></tr>
           <tr v-for="row in rows" :key="row.id">
             <td class="clock"><span>{{ row.period }}</span>{{ row.clock }}</td>
             <td class="score">{{ row.score }}</td>
-            <td class="team">{{ row.team === 'Team A' ? 'Blue' : row.team === 'Team B' ? 'Red' : row.team }}</td>
+            <td class="team">{{ teamNickname(row.team) }}</td>
             <td>{{ row.event }}</td>
           </tr>
         </tbody>
@@ -30,6 +73,10 @@ defineProps({ rows: { type: Array, default: () => [] } });
 header { padding: 10px; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; }
 h3 { margin: 0; color: #333; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: normal; }
 header span { font-size: 11px; color: #666; }
+.copy-controls { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.copy-controls button { padding: 4px 8px; border: 1px solid #bbb; border-radius: 4px; background: #f9fafb; color: #333; font: inherit; cursor: pointer; }
+.copy-controls button:hover:not(:disabled) { background: #e5e7eb; }
+.copy-controls button:disabled { opacity: 0.5; cursor: default; }
 .event-scroll { max-height: 340px; overflow: auto; }
 table { border-collapse: collapse; width: 100%; text-align: left; }
 th, td { padding: 8px; vertical-align: top; border-top: 1px solid #e5e7eb; }

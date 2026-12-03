@@ -63,6 +63,7 @@ export const api = {
   }),
   listRuns: () => request('/runs'),
   getRun: (id) => request(`/runs/${id}`),
+  rosterMatchmaking: (id) => request(`/runs/${id}/roster-matchmaking`),
   getLogs: (id) => requestText(`/runs/${id}/logs`),
   getMetricCatalog: (id) => request(`/runs/${id}/metrics/catalog`),
   getHistoricalElo: (id) => request(`/runs/${id}/elo`),

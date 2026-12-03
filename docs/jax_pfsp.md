@@ -11,6 +11,7 @@ the configuration page. They are included in saved configs, copies, launch
 commands, and resume checks.
 
 - `opponent_pool_sampling` / `--opponent-pool-sampling`: `recency` (default) or `pfsp`.
+- `opponent_pfsp_exponent` / `--opponent-pfsp-exponent`: default `1.0`; finite and positive. Raises only competitive weights `p(1-p)` to this power before normalization. Larger values favor closer matchups; the hard weights `(1-p)^2`, alpha blend, and exploration stay unchanged.
 - `opponent_pfsp_alpha` / `--opponent-pfsp-alpha`: default `0.5`; 0 favors even matches, 1 favors hard opponents.
 - `opponent_pfsp_epsilon` / `--opponent-pfsp-epsilon`: default `0.1`; uniform exploration across all eligible candidates.
 
@@ -184,7 +185,7 @@ excluded. This is not a production throughput benchmark.
 For recent win score `w` against each candidate:
 
 ```text
-even = normalize(w * (1 - w))
+even = normalize((w * (1 - w))^opponent_pfsp_exponent)
 hard = normalize((1 - w)^2)
 P = (1 - epsilon) * ((1 - alpha) * even + alpha * hard) + epsilon / N
 ```
@@ -217,7 +218,7 @@ Checkpoints retain estimator state/config, stable candidate identity, pinned
 assignments/modes, environment state, and RNG state. Legacy checkpoints without
 PFSP evidence initialize neutral priors with an explicit resume message; unchanged
 legacy recency configs remain compatible. Resume rejects changes to an existing
-PFSP sampler configuration. No active run is converted automatically.
+PFSP sampler configuration. Missing exponent fields in legacy checkpoints mean 1.0. No active run is converted automatically.
 
 ## Training observability
 

@@ -168,6 +168,7 @@ class TrajectoryBatch(NamedTuple):
     terminal_opponent_score: Any = None
     learner_started_with_possession: Any = None
     terminal_learner_win_score: Any = None
+    roster_diagnostics: Any = None
     shot_defense_diagnostics: Any = None
     pressure_diagnostics: Any = None
     learner_check_opportunities: Any = None

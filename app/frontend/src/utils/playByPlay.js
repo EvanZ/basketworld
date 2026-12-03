@@ -39,14 +39,17 @@ export function playByPlayForStep(state, previous = {}, names = {}) {
   const rows = [];
   const player = (raw) => {
     const id = playerId(raw);
-    return id === null ? 'Unknown player' : `#${id}${names[id] ? ` ${names[id]}` : ''}`;
+    const identity = state.league_rosters?.players?.[id] || previous.league_rosters?.players?.[id];
+    const name = identity?.name || names[id];
+    return id === null ? 'Unknown player' : `#${identity?.jersey_number ?? id}${name ? ` ${name}` : ''}`;
   };
   // Stable roster IDs must win over offense/defense roles after a turnover.
   const team = (raw) => {
     const id = playerId(raw);
     if (id === null) return '—';
-    if ((state.team_a_ids || previous.team_a_ids || []).map(Number).includes(id)) return 'Team A';
-    if ((state.team_b_ids || previous.team_b_ids || []).map(Number).includes(id)) return 'Team B';
+    const teams = state.league_rosters?.teams || previous.league_rosters?.teams;
+    if ((state.team_a_ids || previous.team_a_ids || []).map(Number).includes(id)) return teams?.team_a?.name || 'Team A';
+    if ((state.team_b_ids || previous.team_b_ids || []).map(Number).includes(id)) return teams?.team_b?.name || 'Team B';
     if ((previous.offense_ids || state.offense_ids || []).map(Number).includes(id)) return 'Offense';
     if ((previous.defense_ids || state.defense_ids || []).map(Number).includes(id)) return 'Defense';
     return '—';

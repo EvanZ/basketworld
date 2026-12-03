@@ -24,12 +24,28 @@ PPP_COUNTERS = (
 )
 
 
-def probabilities(win_scores, alpha: float, epsilon: float) -> np.ndarray:
+def competitive_weights(win_scores, exponent: float = 1.0) -> np.ndarray:
+    """Weights proportional to [p(1-p)]**exponent, stable for large exponents."""
+    if not np.isfinite(exponent) or exponent <= 0:
+        raise ValueError("PFSP exponent must be finite and strictly positive")
+    p = np.asarray(win_scores, dtype=np.float64)
+    weights = p * (1 - p)
+    if exponent == 1.0 or not weights.size:
+        return weights
+    # Scaling each candidate vector leaves its normalized distribution unchanged
+    # and prevents every weight underflowing to zero for a large exponent.
+    peak = weights.max(axis=-1, keepdims=True)
+    scaled = np.divide(weights, peak, out=np.zeros_like(weights), where=peak > 0)
+    return scaled ** exponent
+
+
+def probabilities(win_scores, alpha: float, epsilon: float, exponent: float = 1.0) -> np.ndarray:
     if not all(np.isfinite(x) and 0 <= x <= 1 for x in (alpha, epsilon)):
         raise ValueError("PFSP alpha and epsilon must be finite and in [0, 1]")
     w = np.asarray(win_scores, dtype=np.float64)
     if w.ndim != 1 or not np.all(np.isfinite(w) & (w >= 0) & (w <= 1)):
         raise ValueError("PFSP win scores must be a finite vector in [0, 1]")
+    even_weights = competitive_weights(w, exponent)
     if not w.size:
         return np.zeros(0, dtype=np.float32)
     uniform = np.full(w.size, 1 / w.size)
@@ -37,7 +53,7 @@ def probabilities(win_scores, alpha: float, epsilon: float) -> np.ndarray:
     def normalize(weights):
         return weights / weights.sum() if weights.sum() > 0 else uniform
 
-    blend = (1 - alpha) * normalize(w * (1 - w)) + alpha * normalize((1 - w) ** 2)
+    blend = (1 - alpha) * normalize(even_weights) + alpha * normalize((1 - w) ** 2)
     return ((1 - epsilon) * blend + epsilon * uniform).astype(np.float32)
 
 
@@ -153,7 +169,7 @@ class PFSPState:
         for side, role_games in role_counts.items():
             entry[f"{side}_start_games"] += int(role_games)
 
-    def sampling_snapshot(self, candidates, *, update, alpha, epsilon):
+    def sampling_snapshot(self, candidates, *, update, alpha, epsilon, exponent=1.0):
         """Snapshot BEFORE the rollout: logged w equals the sampling input."""
         metrics, distributions = {}, []
         for mode in MODES:
@@ -171,7 +187,7 @@ class PFSPState:
             )
             probs = np.zeros(len(rows), dtype=np.float32)
             probs[eligible] = probabilities(
-                [row[2] for row, keep in zip(rows, eligible) if keep], alpha, epsilon
+                [row[2] for row, keep in zip(rows, eligible) if keep], alpha, epsilon, exponent
             )
             distributions.append(probs)
             for (identity, entry, w, count, candidate), probability in zip(

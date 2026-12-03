@@ -219,6 +219,23 @@ def get_run(run_id: str) -> RunDetail:
     )
 
 
+@app.get('/api/v1/runs/{run_id}/roster-matchmaking')
+def get_roster_matchmaking(run_id: str) -> dict:
+    run = _run_or_404(run_id)
+    if run['config'].get('roster_matchmaking', 'uniform') != 'pfsp':
+        return {'available': False, 'reason': 'This run uses uniform roster selection.'}
+    path = Path(run['log_file']).parent / 'roster_matchmaking.json'
+    if not path.is_file():
+        return {'available': False, 'reason': 'Waiting for the first roster matchmaking report.'}
+    try:
+        report = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail='Roster matchmaking report is temporarily unavailable.') from exc
+    if report.get('league_reference') != run['config'].get('league_reference'):
+        raise HTTPException(status_code=409, detail='Roster report league does not match this run.')
+    return {'available': True, **report}
+
+
 @app.get("/api/v1/runs/{run_id}/metrics/catalog")
 def get_run_metric_catalog(run_id: str) -> dict:
     run = _run_or_404(run_id)

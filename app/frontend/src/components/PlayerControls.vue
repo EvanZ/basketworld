@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import { defineExpose } from 'vue';
+import { teamDisplayNames } from '../utils/teamIdentity';
 import HexagonControlPad from './HexagonControlPad.vue';
 import MathEquation from './MathEquation.vue';
 import SkillRatingsWorkbench from './SkillRatingsWorkbench.vue';
@@ -225,6 +226,8 @@ const props = defineProps({
   },
 });
 
+const teamNames = computed(() => teamDisplayNames(props.gameState, { nicknameOnly: true }));
+
 function formatPlayerIdentity(playerId) {
   const id = Number(playerId);
   if (!Number.isFinite(id)) return 'Unknown player';
@@ -232,11 +235,27 @@ function formatPlayerIdentity(playerId) {
   const numbers = props.playerJerseyNumbers || {};
   const rawName = names[id] ?? names[String(id)];
   const rawNumber = numbers[id] ?? numbers[String(id)] ?? id;
-  const name = typeof rawName === 'string' ? rawName.trim().toUpperCase() : '';
+  const name = typeof rawName === 'string' ? rawName.trim().split(/\s+/).at(-1).toUpperCase() : '';
   const jersey = String(rawNumber ?? '').trim();
   if (name && jersey) return `${name} #${jersey}`;
   if (name) return name;
   return `Player #${jersey || id}`;
+}
+
+function groupSkillRowsByTeam(rows) {
+  const userIds = new Set((props.gameState?.user_player_ids || []).map(Number));
+  const aiIds = new Set((props.gameState?.ai_player_ids || []).map(Number));
+  const groups = new Map();
+  rows.forEach((row, inputIndex) => {
+    const id = Number(row.playerId);
+    const key = userIds.has(id) ? 'player' : aiIds.has(id) ? 'ai' : (row.teamClass || 'unknown');
+    if (!groups.has(key)) {
+      groups.set(key, { key, name: teamNames.value[key] || 'Unknown team', rows: [] });
+    }
+    // Preserve the original input index when grouping editable rebound rows.
+    groups.get(key).rows.push({ ...row, inputIndex });
+  });
+  return ['player', 'ai', 'unknown'].flatMap(key => groups.has(key) ? [groups.get(key)] : []);
 }
 
 const emit = defineEmits(['actions-submitted', 'update:activePlayerId', 'move-recorded', 'policy-swap-requested', 'swap-teams-requested', 'selections-changed', 'refresh-policies', 'mcts-options-changed', 'mcts-toggle-changed', 'state-updated', 'eval-config-changed', 'template-config-changed', 'eval-run', 'template-self-play', 'active-tab-changed', 'ball-holder-updating', 'ball-holder-changed', 'stats-reset', 'counterfactual-replay-loaded', 'playbook-analysis-loaded', 'pass-lab-config-changed', 'multi-possession-limit-requested']);
@@ -661,10 +680,12 @@ function requestMultiPossessionLimitRestart() {
 }
 
 const playerPolicyLabel = computed(() => {
+  if (props.gameState?.league_rosters?.teams) return teamNames.value.player;
   if (isMultiPossessionGame.value) return 'Player team';
   return `Player (${props.gameState?.user_team_name || 'OFFENSE'})`;
 });
 const opponentPolicyLabel = computed(() => {
+  if (props.gameState?.league_rosters?.teams) return teamNames.value.ai;
   if (isMultiPossessionGame.value) return 'Opponent team';
   return `Opponent (${props.gameState?.user_team_name === 'OFFENSE' ? 'DEFENSE' : 'OFFENSE'})`;
 });
@@ -1747,7 +1768,8 @@ const sampledShootingSkillRows = computed(() => {
     if (![layup, threePt, dunk].some(Number.isFinite)) return [];
     return [{
       playerId,
-      team: userSet.has(playerId) ? 'Player' : (aiSet.has(playerId) ? 'AI' : 'Unknown'),
+      team: userSet.has(playerId) ? teamNames.value.player : (aiSet.has(playerId) ? teamNames.value.ai : 'Unknown'),
+      teamClass: userSet.has(playerId) ? 'player' : (aiSet.has(playerId) ? 'ai' : 'unknown'),
       layup: Number.isFinite(layup) ? layup : null,
       threePt: Number.isFinite(threePt) ? threePt : null,
       dunk: Number.isFinite(dunk) ? dunk : null,
@@ -1821,7 +1843,8 @@ const sampledEpisodeSkillRows = computed(() => {
     if (!raw || typeof raw !== 'object') return [];
     return [{
       playerId,
-      team: userSet.has(playerId) ? 'Player' : (aiSet.has(playerId) ? 'AI' : 'Unknown'),
+      team: userSet.has(playerId) ? teamNames.value.player : (aiSet.has(playerId) ? teamNames.value.ai : 'Unknown'),
+      teamClass: userSet.has(playerId) ? 'player' : (aiSet.has(playerId) ? 'ai' : 'unknown'),
       pressure: Number(raw.pressure),
       shotContest: Number(raw.shot_contest),
       steal: Number(raw.steal),
@@ -3726,7 +3749,8 @@ const evalPlayerSkillRows = computed(() => {
     };
     return {
       playerId,
-      team: userIds.has(Number(playerId)) ? 'Player' : (aiIds.has(Number(playerId)) ? 'AI' : 'Unknown'),
+      team: userIds.has(Number(playerId)) ? teamNames.value.player : (aiIds.has(Number(playerId)) ? teamNames.value.ai : 'Unknown'),
+      teamClass: userIds.has(Number(playerId)) ? 'player' : (aiIds.has(Number(playerId)) ? 'ai' : 'unknown'),
       layup: numberOrZero('layup'),
       threePt: numberOrZero('three_pt'),
       dunk: numberOrZero('dunk'),
@@ -5486,7 +5510,7 @@ const actionModeMatrixRows = computed(() => {
   if (!cells || typeof cells !== 'object') return [];
   return Object.entries(cells).map(([key, cell]) => ({
     key,
-    label: `PL ${cell?.player_action_mode || '?'} · AI ${cell?.ai_action_mode || '?'}`,
+    label: `${teamNames.value.player} ${cell?.player_action_mode || '?'} · ${teamNames.value.ai} ${cell?.ai_action_mode || '?'}`,
     record: `${Number(cell?.player_wins || 0)}-${Number(cell?.ties || 0)}-${Number(cell?.player_losses || 0)}`,
     margin: formatDebugNumber(cell?.completed_margin_mean, 2),
     playerPpp: formatDebugNumber(cell?.user_points_per_completed_offensive_possession ?? cell?.user_points_per_possession, 2),
@@ -6129,8 +6153,8 @@ function evalPlayerTeam(playerId) {
   const pid = Number(playerId);
   const userIds = new Set((props.gameState?.user_player_ids || []).map(Number));
   const aiIds = new Set((props.gameState?.ai_player_ids || []).map(Number));
-  if (userIds.has(pid)) return { label: 'Player', order: 0, className: 'player-team' };
-  if (aiIds.has(pid)) return { label: 'AI', order: 1, className: 'ai-team' };
+  if (userIds.has(pid)) return { label: teamNames.value.player, order: 0, className: 'player-team' };
+  if (aiIds.has(pid)) return { label: teamNames.value.ai, order: 1, className: 'ai-team' };
   const teamAIds = new Set((props.gameState?.team_a_ids || []).map(Number));
   if (teamAIds.has(pid)) return { label: 'Team A', order: 0, className: 'player-team' };
   return { label: 'Team B', order: 1, className: 'ai-team' };
@@ -6909,14 +6933,14 @@ async function copyStatsMarkdown() {
     const summary = [
       ['Episodes', String(s.episodes)],
       ['Completed possessions', String(s.totalPossessions)],
-      ['Player offensive possessions', String(s.offensivePossessions)],
-      ['AI offensive possessions', String(s.opponentOffensivePossessions)],
-      ['Player points', String(s.points)],
-      ['AI points', String(s.opponentPoints)],
-      ['Player check pickups', `${playerCheckPickups.value.pickups} / ${playerCheckPickups.value.opportunities} (${playerCheckPickupRate.value.toFixed(1)}%)`],
-      ['AI check pickups', `${aiCheckPickups.value.pickups} / ${aiCheckPickups.value.opportunities} (${aiCheckPickupRate.value.toFixed(1)}%)`],
-      ['Player PPP', ppp.value.toFixed(2)],
-      ['AI PPP', opponentPpp.value.toFixed(2)],
+      [`${teamNames.value.player} offensive possessions`, String(s.offensivePossessions)],
+      [`${teamNames.value.ai} offensive possessions`, String(s.opponentOffensivePossessions)],
+      [`${teamNames.value.player} points`, String(s.points)],
+      [`${teamNames.value.ai} points`, String(s.opponentPoints)],
+      [`${teamNames.value.player} check pickups`, `${playerCheckPickups.value.pickups} / ${playerCheckPickups.value.opportunities} (${playerCheckPickupRate.value.toFixed(1)}%)`],
+      [`${teamNames.value.ai} check pickups`, `${aiCheckPickups.value.pickups} / ${aiCheckPickups.value.opportunities} (${aiCheckPickupRate.value.toFixed(1)}%)`],
+      [`${teamNames.value.player} PPP`, ppp.value.toFixed(2)],
+      [`${teamNames.value.ai} PPP`, opponentPpp.value.toFixed(2)],
       ['Avg total reward/ep', avgRewardPerEp.value.toFixed(2)],
       ['Avg ep length (steps)', safeDiv(s.episodeStepsSum, Math.max(1, s.episodes)).toFixed(1)],
       ['Total assists', String(s.dunk.assists + s.twoPt.assists + s.threePt.assists)],
@@ -7153,10 +7177,10 @@ const entropyRows = computed(() => {
     const isUserTeam = stableUserIds.includes(pid);
     const teamLabel = offenseIds.includes(pid) ? 'Offense' : 'Defense';
     const policyOwner = isUserTeam
-      ? 'Player policy'
+      ? `${teamNames.value.player} policy`
       : opponentHasOwnPolicy
-        ? 'Opponent policy'
-        : 'Player policy (mirror)';
+        ? `${teamNames.value.opponent} policy`
+        : `${teamNames.value.player} policy (mirror)`;
 
     return { playerId: pid, teamLabel, policyOwner, entropy, isUserTeam };
   });
@@ -8598,8 +8622,8 @@ const tokenAttentionObserverOptions = computed(() => {
   const byObserver = tokenAttentionByObserver.value;
   if (!byObserver || typeof byObserver !== 'object') return [];
   const options = [];
-  if (byObserver.player) options.push({ value: 'player', label: 'Player' });
-  if (byObserver.opponent) options.push({ value: 'opponent', label: 'Opponent' });
+  if (byObserver.player) options.push({ value: 'player', label: teamNames.value.player });
+  if (byObserver.opponent) options.push({ value: 'opponent', label: teamNames.value.opponent });
   if (!options.length) {
     if (byObserver.offense) options.push({ value: 'offense', label: 'Offense' });
     if (byObserver.defense) options.push({ value: 'defense', label: 'Defense' });
@@ -9358,12 +9382,12 @@ function offenseSkillDeltaLabel(idx) {
             </h5>
             <div class="param-item" data-tooltip="Number of evaluated episodes included in these stats."><span class="param-name">Episodes played:</span><span class="param-value">{{ statsState.episodes }}</span></div>
             <div class="param-item" data-tooltip="Completed possessions by both teams across the evaluated games. Incomplete final possessions are excluded."><span class="param-name">Completed possessions:</span><span class="param-value">{{ totalCompletedPossessions }}</span></div>
-            <div class="param-item" data-tooltip="Completed possessions in which the Player team was on offense. PPP uses this denominator."><span class="param-name">Player offensive possessions:</span><span class="param-value">{{ offensivePossessions }}</span></div>
-            <div class="param-item" data-tooltip="Completed possessions in which the AI team was on offense. The Player and AI offensive-possession counts add up to completed possessions."><span class="param-name">AI offensive possessions:</span><span class="param-value">{{ opponentOffensivePossessions }}</span></div>
-            <div class="param-item" data-tooltip="Points scored by the fixed blue Player team. In multi-possession evaluation, this comes from the stable team-A scoreboard rather than the changing offensive role."><span class="param-name">Player points:</span><span class="param-value">{{ statsState.points }}</span></div>
-            <div class="param-item" data-tooltip="Points scored by the fixed red AI team. In multi-possession evaluation, this comes from the stable team-B scoreboard rather than the changing defensive role."><span class="param-name">AI points:</span><span class="param-value">{{ statsState.opponentPoints }}</span></div>
-            <div class="param-item" data-tooltip="Completed Player-team pickups divided by every check opportunity for the Player team. An opportunity begins when that team enters a check phase, whether it later picks up or violates."><span class="param-name">Player check pickups:</span><span class="param-value">{{ playerCheckPickups.pickups }} / {{ playerCheckPickups.opportunities }} ({{ playerCheckPickupRate.toFixed(1) }}%)</span></div>
-            <div class="param-item" data-tooltip="Completed AI-team pickups divided by every check opportunity for the AI team. An opportunity begins when that team enters a check phase, whether it later picks up or violates."><span class="param-name">AI check pickups:</span><span class="param-value">{{ aiCheckPickups.pickups }} / {{ aiCheckPickups.opportunities }} ({{ aiCheckPickupRate.toFixed(1) }}%)</span></div>
+            <div class="param-item" :data-tooltip="`Completed possessions in which the ${teamNames.player} team was on offense. PPP uses this denominator.`"><span class="param-name">{{ teamNames.player }} offensive possessions:</span><span class="param-value">{{ offensivePossessions }}</span></div>
+            <div class="param-item" :data-tooltip="`Completed possessions in which the ${teamNames.ai} team was on offense. The ${teamNames.player} and ${teamNames.ai} offensive-possession counts add up to completed possessions.`"><span class="param-name">{{ teamNames.ai }} offensive possessions:</span><span class="param-value">{{ opponentOffensivePossessions }}</span></div>
+            <div class="param-item" :data-tooltip="`Points scored by the fixed blue ${teamNames.player} team. In multi-possession evaluation, this comes from the stable team-A scoreboard rather than the changing offensive role.`"><span class="param-name">{{ teamNames.player }} points:</span><span class="param-value">{{ statsState.points }}</span></div>
+            <div class="param-item" :data-tooltip="`Points scored by the fixed red ${teamNames.ai} team. In multi-possession evaluation, this comes from the stable team-B scoreboard rather than the changing defensive role.`"><span class="param-name">{{ teamNames.ai }} points:</span><span class="param-value">{{ statsState.opponentPoints }}</span></div>
+            <div class="param-item" :data-tooltip="`Completed ${teamNames.player}-team pickups divided by every check opportunity for the ${teamNames.player} team. An opportunity begins when that team enters a check phase, whether it later picks up or violates.`"><span class="param-name">{{ teamNames.player }} check pickups:</span><span class="param-value">{{ playerCheckPickups.pickups }} / {{ playerCheckPickups.opportunities }} ({{ playerCheckPickupRate.toFixed(1) }}%)</span></div>
+            <div class="param-item" :data-tooltip="`Completed ${teamNames.ai}-team pickups divided by every check opportunity for the ${teamNames.ai} team. An opportunity begins when that team enters a check phase, whether it later picks up or violates.`"><span class="param-name">{{ teamNames.ai }} check pickups:</span><span class="param-value">{{ aiCheckPickups.pickups }} / {{ aiCheckPickups.opportunities }} ({{ aiCheckPickupRate.toFixed(1) }}%)</span></div>
             <div class="param-item" data-tooltip="Total credited assists on made shots by the user team."><span class="param-name">Total assists:</span><span class="param-value">{{ totalAssists }}</span></div>
             <div class="param-item" data-tooltip="Missed shots that still qualified as potential assists."><span class="param-name">Total potential assists (missed):</span><span class="param-value">{{ totalPotentialAssists }}</span></div>
             <div class="param-item" data-tooltip="Total turnovers committed by the user team."><span class="param-name">Total turnovers:</span><span class="param-value">{{ statsState.turnovers }}</span></div>
@@ -9382,8 +9406,8 @@ function offenseSkillDeltaLabel(idx) {
             <div class="param-item" data-tooltip="Total lane-rule violations (illegal defense + offensive 3-second)."><span class="param-name">Total violations:</span><span class="param-value">{{ totalViolations }}</span></div>
             <div class="param-item" data-tooltip="Defenders stayed in the lane too long without guarding; counts technical-style lane violations."><span class="param-name">Illegal defense violations:</span><span class="param-value">{{ statsState.violations?.defensiveLane || 0 }}</span></div>
             <div class="param-item" data-tooltip="Offense kept a player in the lane beyond the 3-second limit, causing turnovers."><span class="param-name">Offensive 3-second violations:</span><span class="param-value">{{ statsState.violations?.offensiveThreeSeconds || 0 }}</span></div>
-            <div class="param-item" data-tooltip="Player-team points divided only by the Player team's completed offensive possessions. This remains valid when a game contains many alternating possessions."><span class="param-name">Player PPP:</span><span class="param-value">{{ ppp.toFixed(2) }}</span></div>
-            <div class="param-item" data-tooltip="AI-team points divided only by the AI team's completed offensive possessions."><span class="param-name">AI PPP:</span><span class="param-value">{{ opponentPpp.toFixed(2) }}</span></div>
+            <div class="param-item" :data-tooltip="`${teamNames.player}-team points divided only by the ${teamNames.player} team's completed offensive possessions. This remains valid when a game contains many alternating possessions.`"><span class="param-name">{{ teamNames.player }} PPP:</span><span class="param-value">{{ ppp.toFixed(2) }}</span></div>
+            <div class="param-item" :data-tooltip="`${teamNames.ai}-team points divided only by the ${teamNames.ai} team's completed offensive possessions.`"><span class="param-name">{{ teamNames.ai }} PPP:</span><span class="param-value">{{ opponentPpp.toFixed(2) }}</span></div>
             <div class="param-item" data-tooltip="Average total environment reward for the user team, including scoring reward plus any assist, violation, phi-shaping, or other configured reward terms. This is only expected to match PPP when those auxiliary terms are disabled and the terminal reward mode is PPP-compatible."><span class="param-name">Avg total reward/ep:</span><span class="param-value">{{ avgRewardPerEp.toFixed(2) }}</span></div>
             <div class="param-item" data-tooltip="Average number of steps per episode."><span class="param-name">Avg ep length (steps):</span><span class="param-value">{{ avgEpisodeLen.toFixed(1) }}</span></div>
           </div>
@@ -9442,7 +9466,7 @@ function offenseSkillDeltaLabel(idx) {
               Action-Mode Matrix
               <span
                 class="category-help"
-                title="Same policies, paired starts, environment configuration, and evaluation seed; only Player/AI argmax versus sampled action selection changes. Record is Player wins-ties-losses."
+                :title="`Same policies, paired starts, environment configuration, and evaluation seed; only ${teamNames.player}/${teamNames.ai} argmax versus sampled action selection changes. Record is ${teamNames.player} wins-ties-losses.`"
                 aria-label="Action-mode matrix help"
                 tabindex="0"
               >?</span>
@@ -9451,7 +9475,7 @@ function offenseSkillDeltaLabel(idx) {
               v-for="row in actionModeMatrixRows"
               :key="`action-mode-${row.key}`"
               class="param-item"
-              :data-tooltip="`Record ${row.record}; mean Player margin ${row.margin}; PPP PL ${row.playerPpp}, AI ${row.aiPpp}; ball-handler pressure ${row.pressure}; centroid distance ${row.centroid} hex.`"
+              :data-tooltip="`Record ${row.record}; mean ${teamNames.player} margin ${row.margin}; PPP ${teamNames.player} ${row.playerPpp}, ${teamNames.ai} ${row.aiPpp}; ball-handler pressure ${row.pressure}; centroid distance ${row.centroid} hex.`"
             >
               <span class="param-name">{{ row.label }}:</span>
               <span class="param-value">{{ row.record }} · Δ {{ row.margin }}</span>
@@ -9726,13 +9750,13 @@ function offenseSkillDeltaLabel(idx) {
         <div v-else>
           <div class="episode-totals">
             <div class="total-item">
-              <span class="team-label offense">Player policy</span>
+              <span class="team-label offense">{{ teamNames.player }} policy</span>
               <span class="reward-value">
                 {{ entropyTotals.playerPolicy !== null ? entropyTotals.playerPolicy.toFixed(3) : '—' }}
               </span>
             </div>
             <div class="total-item">
-              <span class="team-label defense">Opponent policy</span>
+              <span class="team-label defense">{{ teamNames.opponent }} policy</span>
               <span class="reward-value">
                 {{ entropyTotals.opponentPolicy !== null ? entropyTotals.opponentPolicy.toFixed(3) : '—' }}
               </span>
@@ -10350,7 +10374,7 @@ function offenseSkillDeltaLabel(idx) {
                 v-model="playbookPlayerDeterministic"
                 :disabled="playbookControlsDisabled"
               />
-              Player deterministic
+              {{ teamNames.player }} deterministic
             </label>
             <label class="inline-label">
               <input
@@ -10358,7 +10382,7 @@ function offenseSkillDeltaLabel(idx) {
                 v-model="playbookOpponentDeterministic"
                 :disabled="playbookControlsDisabled"
               />
-              Opponent deterministic
+              {{ teamNames.opponent }} deterministic
             </label>
             <span class="status-note">
               {{ playbookRunToEnd
@@ -11405,7 +11429,7 @@ function offenseSkillDeltaLabel(idx) {
             :disabled="props.isEvaluating"
             @change="emitEvalConfigUpdate({ actionModeMatrix: $event.target.checked })"
           />
-          Run four-way Player/AI action-mode matrix
+          Run four-way {{ teamNames.player }}/{{ teamNames.ai }} action-mode matrix
         </label>
         <span class="status-note">
           Runs the selected episode count in each of four same-seed argmax/sampled matchups.
@@ -12246,23 +12270,24 @@ function offenseSkillDeltaLabel(idx) {
             <div class="offense-skills-editor">
               <div class="offense-skills-row header sampled-shooting-skills-row">
                 <span>Player</span>
-                <span>Team</span>
                 <span>Layup</span>
                 <span>3PT</span>
                 <span>Dunk</span>
               </div>
-              <div
-                class="offense-skills-row sampled-shooting-skills-row"
-                v-for="row in sampledShootingSkillRows"
-                :key="`sampled-shooting-skill-${row.playerId}`"
-                data-tooltip="Per-episode shooting skills sampled at game creation. These remain fixed while Player and AI alternate between offense and defense."
-              >
-                <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
-                <span class="param-value" :class="`skill-team-${row.team.toLowerCase()}`">{{ row.team }}</span>
-                <span class="param-value">{{ formatSampledShootingSkill(row.layup) }}</span>
-                <span class="param-value">{{ formatSampledShootingSkill(row.threePt) }}</span>
-                <span class="param-value">{{ formatSampledShootingSkill(row.dunk) }}</span>
-              </div>
+              <template v-for="group in groupSkillRowsByTeam(sampledShootingSkillRows)" :key="group.key">
+                <h6 class="skill-team-heading" :class="`skill-team-${group.key}`">{{ group.name }}</h6>
+                <div
+                  class="offense-skills-row sampled-shooting-skills-row"
+                  v-for="row in group.rows"
+                  :key="`sampled-shooting-skill-${row.playerId}`"
+                  :data-tooltip="`Per-episode shooting skills sampled at game creation. These remain fixed while ${teamNames.player} and ${teamNames.ai} alternate between offense and defense.`"
+                >
+                  <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
+                  <span class="param-value">{{ formatSampledShootingSkill(row.layup) }}</span>
+                  <span class="param-value">{{ formatSampledShootingSkill(row.threePt) }}</span>
+                  <span class="param-value">{{ formatSampledShootingSkill(row.dunk) }}</span>
+                </div>
+              </template>
             </div>
           </div>
           <div class="param-category" v-if="trainedShotDefenseRows.length">
@@ -12278,23 +12303,24 @@ function offenseSkillDeltaLabel(idx) {
             <div class="offense-skills-editor">
               <div class="offense-skills-row header sampled-episode-skills-row">
                 <span>Player</span>
-                <span>Team</span>
                 <span>Handle</span>
                 <span>Passing</span>
                 <span title="Resistance to jump-shot pressure; active only when trained with contested shooting">Contested shot</span>
               </div>
-              <div
-                class="offense-skills-row sampled-episode-skills-row"
-                v-for="row in sampledEpisodeSkillRows"
-                :key="`sampled-offense-skill-${row.playerId}`"
-                data-tooltip="Episode-stable offensive attributes. Ball handling resists live-ball pressure turnovers; passing reduces interception risk."
-              >
-                <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
-                <span class="param-value" :class="`skill-team-${row.team.toLowerCase()}`">{{ row.team }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.ballHandling) }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.passing) }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.contestedShooting) }}</span>
-              </div>
+              <template v-for="group in groupSkillRowsByTeam(sampledEpisodeSkillRows)" :key="group.key">
+                <h6 class="skill-team-heading" :class="`skill-team-${group.key}`">{{ group.name }}</h6>
+                <div
+                  class="offense-skills-row sampled-episode-skills-row"
+                  v-for="row in group.rows"
+                  :key="`sampled-offense-skill-${row.playerId}`"
+                  data-tooltip="Episode-stable offensive attributes. Ball handling resists live-ball pressure turnovers; passing reduces interception risk."
+                >
+                  <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.ballHandling) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.passing) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.contestedShooting) }}</span>
+                </div>
+              </template>
             </div>
           </div>
           <div class="param-category" v-if="sampledEpisodeSkillRows.length">
@@ -12302,25 +12328,26 @@ function offenseSkillDeltaLabel(idx) {
             <div class="offense-skills-editor">
               <div class="offense-skills-row header sampled-episode-skills-row sampled-defense-skills-row">
                 <span>Player</span>
-                <span>Team</span>
                 <span>Pressure</span>
                 <span>Contest</span>
                 <span>Steal</span>
                 <span title="Adjacent finishing defense and blocks; active only when trained with rim protection">Rim</span>
               </div>
-              <div
-                class="offense-skills-row sampled-episode-skills-row sampled-defense-skills-row"
-                v-for="row in sampledEpisodeSkillRows"
-                :key="`sampled-defense-skill-${row.playerId}`"
-                data-tooltip="Episode-stable defensive attributes. Pressure increases live-ball turnover contribution; contest strengthens geometric shot pressure; steal increases pass-interception contribution."
-              >
-                <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
-                <span class="param-value" :class="`skill-team-${row.team.toLowerCase()}`">{{ row.team }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.pressure) }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.shotContest) }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.steal) }}</span>
-                <span class="param-value">{{ formatEpisodeSkill(row.rimProtection) }}</span>
-              </div>
+              <template v-for="group in groupSkillRowsByTeam(sampledEpisodeSkillRows)" :key="group.key">
+                <h6 class="skill-team-heading" :class="`skill-team-${group.key}`">{{ group.name }}</h6>
+                <div
+                  class="offense-skills-row sampled-episode-skills-row sampled-defense-skills-row"
+                  v-for="row in group.rows"
+                  :key="`sampled-defense-skill-${row.playerId}`"
+                  data-tooltip="Episode-stable defensive attributes. Pressure increases live-ball turnover contribution; contest strengthens geometric shot pressure; steal increases pass-interception contribution."
+                >
+                  <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.pressure) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.shotContest) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.steal) }}</span>
+                  <span class="param-value">{{ formatEpisodeSkill(row.rimProtection) }}</span>
+                </div>
+              </template>
             </div>
           </div>
           <div class="param-category" v-if="sampledReboundSkillRows.length">
@@ -12352,27 +12379,28 @@ function offenseSkillDeltaLabel(idx) {
               <div class="rebound-sampler-error" v-if="reboundSkillSamplerError">{{ reboundSkillSamplerError }}</div>
               <div class="offense-skills-row header sampled-rebound-skills-row">
                 <span>Player</span>
-                <span>Team</span>
                 <span>REB skill</span>
                 <span>Specialist</span>
               </div>
-              <div
-                class="offense-skills-row sampled-rebound-skills-row"
-                v-for="(row, idx) in sampledReboundSkillRows"
-                :key="`sampled-rebound-skill-${row.playerId}`"
-                data-tooltip="Current per-episode rebound skill. Positive values reduce effective distance to the rebound target when rebound skill weight is above zero. Apply writes these values into the live JAX state without resetting."
-              >
-                <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
-                <span class="param-value">{{ row.team }}</span>
-                <input
-                  class="env-param-input"
-                  type="number"
-                  step="0.1"
-                  v-model.number="reboundSkillInputs[idx]"
-                  :disabled="reboundSkillUpdating"
-                />
-                <span class="param-value">{{ row.specialist ? 'Yes' : 'No' }}</span>
-              </div>
+              <template v-for="group in groupSkillRowsByTeam(sampledReboundSkillRows)" :key="group.key">
+                <h6 class="skill-team-heading" :class="`skill-team-${group.key}`">{{ group.name }}</h6>
+                <div
+                  class="offense-skills-row sampled-rebound-skills-row"
+                  v-for="row in group.rows"
+                  :key="`sampled-rebound-skill-${row.playerId}`"
+                  data-tooltip="Current per-episode rebound skill. Positive values reduce effective distance to the rebound target when rebound skill weight is above zero. Apply writes these values into the live JAX state without resetting."
+                >
+                  <span class="skills-player">{{ formatPlayerIdentity(row.playerId) }}</span>
+                  <input
+                    class="env-param-input"
+                    type="number"
+                    step="0.1"
+                    v-model.number="reboundSkillInputs[row.inputIndex]"
+                    :disabled="reboundSkillUpdating"
+                  />
+                  <span class="param-value">{{ row.specialist ? 'Yes' : 'No' }}</span>
+                </div>
+              </template>
               <div class="offense-skill-actions">
                 <button
                   class="refresh-policies-btn"
@@ -14951,19 +14979,25 @@ function offenseSkillDeltaLabel(idx) {
 }
 
 .offense-skills-row.sampled-rebound-skills-row {
-  grid-template-columns: 0.9fr 1fr 1fr 1fr;
+  grid-template-columns: 0.9fr 1fr 1fr;
 }
 
 .offense-skills-row.sampled-shooting-skills-row {
-  grid-template-columns: 0.9fr 0.75fr repeat(3, 1fr);
+  grid-template-columns: 0.9fr repeat(3, 1fr);
 }
 
 .offense-skills-row.sampled-episode-skills-row {
-  grid-template-columns: 0.9fr 0.75fr repeat(3, 1fr);
+  grid-template-columns: 0.9fr repeat(3, 1fr);
 }
 
 .offense-skills-row.sampled-defense-skills-row {
-  grid-template-columns: 0.9fr 0.75fr repeat(4, 1fr);
+  grid-template-columns: 0.9fr repeat(4, 1fr);
+}
+
+.skill-team-heading {
+  margin: 0.5rem 0 0.1rem;
+  font-size: 0.85rem;
+  font-weight: 700;
 }
 
 .skill-team-player {

@@ -39,12 +39,21 @@ def compile_league(snapshot, xp):
     )
 
 
-def assign_rosters(static, state, roster_key, counts, seen, jax, jnp):
+def assign_rosters(static, state, roster_key, counts, seen, jax, jnp, opponent_mode=0):
     """One game, two independent roster draws. Never consume policy-opponent RNG."""
     pool = static.league_pool
     next_key, source_key, team_key, normal_key, beta_key = jax.random.split(roster_key, 5)
     persistent = jax.random.uniform(source_key, (2,)) < static.league_team_probability
     indices = jax.random.randint(team_key, (2,), 0, pool.skills.shape[0])
+    learner_side = jnp.where(static.training_player_mask[static.offense_ids[0]] > .5, 0, 1)
+    opponent_side = 1 - learner_side
+    probability = jnp.asarray(1. / pool.skills.shape[0], dtype=jnp.float32)
+    if static.roster_pfsp_probabilities is not None:
+        weights = static.roster_pfsp_probabilities[jnp.asarray(opponent_mode, jnp.int32), indices[learner_side]]
+        draw = jax.random.categorical(jax.random.fold_in(team_key, 89), jnp.log(weights)).astype(jnp.int32)
+        use_pfsp = jnp.all(persistent)
+        indices = indices.at[opponent_side].set(jnp.where(use_pfsp, draw, indices[opponent_side]))
+        probability = jnp.where(use_pfsp, weights[draw], probability)
     shape = (2, pool.skills.shape[1], len(SKILLS))
     fresh = jnp.clip(pool.means + pool.stds * jax.random.normal(normal_key, shape), pool.minimum, pool.maximum)
     rim_index = next(i for i, d in enumerate(SKILLS) if d.key == 'rim_protection')
@@ -61,11 +70,13 @@ def assign_rosters(static, state, roster_key, counts, seen, jax, jnp):
     seen = seen | jnp.any((jnp.arange(pool.skills.shape[0])[:, None] == ids[None, :]), axis=1)
     return state._replace(**updates, rebound_skill_specialist=jnp.zeros_like(state.rebound_skill_specialist),
                           roster_rng=next_key, roster_ids=ids,
+                          roster_selection_probability=probability,
+                          roster_assignment_update=jnp.asarray(static.roster_update if static.roster_update is not None else 0, jnp.int32),
                           roster_counts=counts.at[kind].add(1), roster_seen=seen)
 
 
 def evaluation_static(static, xp):
-    return static if static.league_pool is None else static._replace(league_team_probability=xp.asarray(0., dtype=xp.float32))
+    return static if static.league_pool is None else static._replace(league_team_probability=xp.asarray(0., dtype=xp.float32), roster_pfsp_probabilities=None, roster_update=None)
 
 
 def flush_roster_metrics(states, jnp):
@@ -81,6 +92,8 @@ def flush_roster_metrics(states, jnp):
 
 def training_league(args):
     from basketworld_jax.leagues import load_league_snapshot
+    from basketworld_jax.train.roster_pfsp import config_values
+    config_values(args)
     source = getattr(args, 'roster_source', 'random')
     probability = float(getattr(args, 'league_team_probability', .75))
     if source not in ('random', 'league') or not np.isfinite(probability) or not 0 <= probability <= 1:
@@ -97,7 +110,8 @@ def training_league(args):
 
 def roster_contract(args):
     snapshot = getattr(args, '_league_snapshot', None)
-    return {'roster_source': getattr(args, 'roster_source', 'random'),
+    from basketworld_jax.train.roster_pfsp import config_values
+    return {**config_values(args), 'roster_source': getattr(args, 'roster_source', 'random'),
             'league_team_probability': float(getattr(args, 'league_team_probability', .75)),
             'league_reference': ({k: snapshot[k] for k in ('league_id', 'version', 'sha256')} if snapshot else None)}
 
@@ -105,11 +119,21 @@ def roster_contract(args):
 def validate_roster_resume(payload, args):
     expected = roster_contract(args)
     saved = payload.get('trainer_config', {})
-    for key, default in [('roster_source', 'random'), ('league_team_probability', .75), ('league_reference', None)]:
+    from basketworld_jax.train.roster_pfsp import DEFAULTS
+    for key, default in [('roster_source', 'random'), ('league_team_probability', .75), ('league_reference', None), *DEFAULTS.items()]:
         if saved.get(key, default) != expected[key]:
             raise ValueError(f'Resume roster configuration mismatch: {key}. Start a new run to change roster settings.')
     if expected['roster_source'] != 'league':
         return
+    if expected['roster_matchmaking'] == 'pfsp':
+        if (payload.get('opponent_pool_state') or {}).get('roster_pfsp_state') is None:
+            raise ValueError('Resume checkpoint is missing roster PFSP evidence.')
+        for state in payload['current_state'].values():
+            get = state.get if isinstance(state, dict) else lambda k: getattr(state, k, None)
+            batch = np.shape(get('positions'))[0]
+            for key in ('roster_selection_probability', 'roster_assignment_update'):
+                if get(key) is None or np.shape(get(key)) != (batch,):
+                    raise ValueError(f'Resume checkpoint is missing valid {key}.')
     n = len(args._league_snapshot['rosters'])
     for state in payload['current_state'].values():
         get = state.get if isinstance(state, dict) else lambda k: getattr(state, k, None)
@@ -118,3 +142,13 @@ def validate_roster_resume(payload, args):
                              ('roster_counts', (batch, 3)), ('roster_seen', (batch, n))]:
             if get(field) is None or np.shape(get(field)) != shape:
                 raise ValueError(f'Resume checkpoint is missing valid {field}; roster state cannot be regenerated.')
+
+
+def roster_transition(static, state, reset_state, reset_done, next_modes, active, jnp):
+    """Small trace of actual pre-reset identities and next-game assignments."""
+    if static.roster_pfsp_probabilities is None:
+        return None
+    return {'ids': state.roster_ids, 'probability': state.roster_selection_probability,
+            'assignment_update': state.roster_assignment_update,
+            'assigned': reset_done & active, 'next_ids': reset_state.roster_ids,
+            'next_mode': jnp.asarray(next_modes, jnp.int32)}

@@ -1,18 +1,21 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import { teamDisplayNames } from './utils/teamIdentity';
 import GameSetup from './components/GameSetup.vue';
 import GameBoard from './components/GameBoard.vue';
 import PlayerControls from './components/PlayerControls.vue';
 import LiveBoxScore from './components/LiveBoxScore.vue';
+import TrainingLeagueRosters from './components/TrainingLeagueRosters.vue';
 import AssistSankey from './components/AssistSankey.vue';
 import { ref as vueRef } from 'vue';
 import KeyboardLegend from './components/KeyboardLegend.vue';
 import PlayByPlayPanel from './components/PlayByPlayPanel.vue';
 import { buildPlayByPlay } from './utils/playByPlay';
-import { initGame, initTemplateSandbox, stepGame, saveEpisode, saveEpisodeFromPngs, startSelfPlay, prepareFastSelfPlay, setMultiPossessionLimit, replayLastEpisode, getPhiParams, setPhiParams, runEvaluation, getEvaluationProgress, getPassStealProbabilities, getStateValues, updatePlayerPosition, setShotClock, resetTurnState, swapPolicies, listPolicies, previewPassSteal, getReboundPreview, applyStartTemplate } from './services/api';
+import { loadLeagueRosters, initGame, initTemplateSandbox, stepGame, saveEpisode, saveEpisodeFromPngs, startSelfPlay, prepareFastSelfPlay, setMultiPossessionLimit, replayLastEpisode, getPhiParams, setPhiParams, runEvaluation, getEvaluationProgress, getPassStealProbabilities, getStateValues, updatePlayerPosition, setShotClock, resetTurnState, swapPolicies, listPolicies, previewPassSteal, getReboundPreview, applyStartTemplate } from './services/api';
 import { resetStatsStorage } from './services/stats';
 import { startEpisodeExport } from './services/api';
 import { actionAnimationFrameCount, actionAnimationTiming, hexDistance } from './utils/actionAnimationTiming';
+import { transitionDurationMs } from './three/presentation';
 import { playerSurnameForId } from './utils/playerIdentity';
 import { hydrateEpisodeSkillMetadata } from './utils/episodeSkillMetadata';
 import {
@@ -310,13 +313,13 @@ const playerDisplayNames = computed(() => {
     ...(gameState.value?.defense_ids || []),
   ].map(Number).filter(Number.isFinite));
   return Object.fromEntries(
-    [...ids].map((playerId) => [playerId, playerSurnameForId(playerId)]),
+    [...ids].map((playerId) => [playerId, gameState.value?.league_rosters?.players?.[playerId]?.name || playerSurnameForId(playerId)]),
   );
 });
 
 const playerJerseyNumbers = computed(() => {
   const ids = Object.keys(playerDisplayNames.value).map(Number);
-  return Object.fromEntries(ids.map((playerId) => [playerId, String(playerId)]));
+  return Object.fromEntries(ids.map((playerId) => [playerId, String(gameState.value?.league_rosters?.players?.[playerId]?.jersey_number ?? playerId)]));
 });
 
 function hasAnyProbabilities(probsByPlayer) {
@@ -535,9 +538,8 @@ function hasPositiveLinkCount(rawMap) {
   return false;
 }
 
-const selectedEvalTeamLabel = computed(() => (
-  evalVisualizationTeam.value === 'ai' ? 'AI' : 'Player'
-));
+const teamNames = computed(() => teamDisplayNames(gameState.value));
+const selectedEvalTeamLabel = computed(() => teamNames.value[evalVisualizationTeam.value === 'ai' ? 'ai' : 'player']);
 
 const selectedEvalTeamPlayerIds = computed(() => stableEvalTeamIds(
   gameState.value,
@@ -1459,6 +1461,10 @@ const END_GAME_GIF_HOLD_SECONDS = 1;
 const moveTransitionMs = computed(() => Math.max(120, gifStepDurationMs.value || BASE_STEP_DURATION_MS));
 const disableTransitionsForCapture = ref(false);
 const moveProgressForCapture = ref(1);
+const threeProgressForCapture = ref(1);
+const threeTimeForCapture = ref(0);
+const cancelEpisodeExport = ref(false);
+const episodeEncoding = ref(false);
 const reboundProgressForCapture = ref(1);
 const showEndGameOutcomeForCapture = ref(true);
 const BASE_STEP_DURATION_MS = 900;
@@ -2738,6 +2744,7 @@ async function handleSelfPlay(preselected = null, startTemplateOptions = null) {
           targetIntervalMs - (performance.now() - visibleStepStartedAt),
         );
         await new Promise(resolve => setTimeout(resolve, remainingDelayMs));
+        await waitForCourtAnimation(() => isCurrentGameSession(activeGameSessionId) && isCurrentSelfPlaySession(sessionId));
       } else {
         throw new Error(response.message || 'Failed to process step.');
       }
@@ -3392,6 +3399,11 @@ function stateHasPositionChange(previousState, state) {
 }
 
 function captureOffsetsForState(previousState, state) {
+  if (gameBoardRef.value?.isThreeActive()) {
+    const duration = gifPlaybackDurationForState(state);
+    const fps = ({ fast: 12, standard: 20, smooth: 30 }[gifAnimationDetail.value] || 20);
+    return captureOffsets(duration, Math.max(2, Math.ceil(duration / 1000 * fps)));
+  }
   const { hasShot, hasPass, hasRebound } = animatedFlashKindsForState(state);
   const moveEnd = moveTransitionMs.value;
   const detail = GIF_CAPTURE_DETAIL[gifAnimationDetail.value] || GIF_CAPTURE_DETAIL.standard;
@@ -3420,6 +3432,7 @@ function captureOffsetsForState(previousState, state) {
 }
 
 function gifPlaybackDurationForState(state) {
+  if (gameBoardRef.value?.isThreeActive()) return transitionDurationMs(state, moveTransitionMs.value);
   const { hasShot, hasPass, hasRebound } = animatedFlashKindsForState(state);
   if (hasRebound) return gifActionTimingForState(state, 'rebound').durationMs;
   if (hasShot) return gifActionTimingForState(state, 'shot').durationMs;
@@ -3497,8 +3510,12 @@ function handleGifRangeBoundaryInput(boundary, event) {
 }
 
 async function handleSaveEpisode() {
-  if (isSavingEpisode.value) return;
+  if (isSavingEpisode.value || isSelfPlaying.value || selfPlayStarting.value || isStepRunning.value) return;
   isSavingEpisode.value = true;
+  cancelEpisodeExport.value = false;
+  const savedReplayPaused = isReplayPaused.value;
+  isReplayPaused.value = true;
+  const exportThree = Boolean(gameBoardRef.value?.isThreeActive());
   let writer;
   const savedStepIndex = currentStepIndex.value;
   const savedHistory = gameHistory.value;
@@ -3536,6 +3553,12 @@ async function handleSaveEpisode() {
       audioVolume: musicVolume.value,
     });
     let frameCount = 0;
+    // Absolute presentation time keeps the dribble phase continuous across
+    // states, including variable shot/rebound durations and partial exports.
+    let elapsedMs = 0;
+    const stateStartTimes = states.map(state => {
+      const start = elapsedMs; elapsedMs += gifPlaybackDurationForState(state); return start;
+    });
     let pendingFrames = [];
     const flushPendingFrames = async () => {
       if (pendingFrames.length === 0) return;
@@ -3570,12 +3593,15 @@ async function handleSaveEpisode() {
           const moveT = moveDurationMs > 0 ? Math.min(1, offset / moveDurationMs) : 1;
           const reboundT = reboundProgressForStateOffset(entry.state, offset);
           const isFinalCaptureFrame = isFinalGameState && offset === offsets[offsets.length - 1];
+          if (cancelEpisodeExport.value) throw new Error('Export cancelled');
+          threeProgressForCapture.value = stepDurationMs > 0 ? Math.min(1, offset / stepDurationMs) : 1;
+          threeTimeForCapture.value = stateStartTimes[i] + offset;
           moveProgressForCapture.value = moveT;
           reboundProgressForCapture.value = reboundT;
           // Keep terminal actions visible during their animation. End Game is
           // rendered only for the final one-second hold after that action.
           showEndGameOutcomeForCapture.value = isFinalCaptureFrame;
-          const interpState = interpolateState(previousState, entry.state, moveT);
+          const interpState = exportThree ? entry.state : interpolateState(previousState, entry.state, moveT);
           const tempHistory = [...states.slice(0, i), interpState];
           gameHistory.value = tempHistory;
           // Vue must commit the explicit visual state before it is cloned into
@@ -3585,6 +3611,9 @@ async function handleSaveEpisode() {
 
           // Render this state as PNG
           if (gameBoardRef.value && gameBoardRef.value.renderStateToPngBlob) {
+            if (Boolean(gameBoardRef.value.isThreeActive()) !== exportThree) {
+              throw new Error('Court view changed during export. Please retry in the selected view.');
+            }
             // eslint-disable-next-line no-await-in-loop
             const png = await gameBoardRef.value.renderStateToPngBlob({
               width: normalizedGifWidthPx(),
@@ -3622,12 +3651,14 @@ async function handleSaveEpisode() {
     }
     
     await flushPendingFrames();
+    if (cancelEpisodeExport.value) throw new Error('Export cancelled');
+    episodeEncoding.value = true;
     episodeSaveProgress.value = `Encoding ${frameCount} frames as ${episodeExportFormat.value.toUpperCase()}…`;
     const res = await writer.finish();
     alert(`Episode saved to ${res.file_path}`);
   } catch (e) {
-    console.error('Failed to save episode:', e);
-    alert(`Failed to save episode: ${e.message}`);
+    if (!cancelEpisodeExport.value) console.error('Failed to save episode:', e);
+    if (!cancelEpisodeExport.value) alert(`Failed to save episode: ${e.message}`);
   } finally {
     await writer?.abort().catch((error) => console.warn('Could not clean up episode export:', error));
     currentStepIndex.value = savedStepIndex;
@@ -3638,6 +3669,9 @@ async function handleSaveEpisode() {
     showEndGameOutcomeForCapture.value = true;
     isSavingEpisode.value = false;
     episodeSaveProgress.value = '';
+    threeProgressForCapture.value = 1;
+    episodeEncoding.value = false;
+    isReplayPaused.value = savedReplayPaused;
   }
 }
 
@@ -3688,6 +3722,16 @@ async function waitForReplayStep(durationMs, runId) {
   return runId === replayAnimationRunId;
 }
 
+async function waitForCourtAnimation(shouldContinue) {
+  await nextTick();
+  // A fast policy response must not cut off the pass, release, flight or catch.
+  // Use actual presentation completion, including pauses and delayed frames.
+  while (shouldContinue() && gameBoardRef.value?.isThreeActive()
+    && gameBoardRef.value?.getPresentationSnapshot()?.progress < 1) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
 async function animateReplayStates(states) {
   if (!Array.isArray(states) || states.length === 0) {
     throw new Error('Invalid replay state sequence');
@@ -3715,6 +3759,7 @@ async function animateReplayStates(states) {
         completed = false;
         return;
       }
+      await waitForCourtAnimation(() => runId === replayAnimationRunId);
     }
   } finally {
     if (runId === replayAnimationRunId) {
@@ -3797,7 +3842,22 @@ function toggleReplayPause() {
   isReplayPaused.value = !isReplayPaused.value;
 }
 
+async function handleLoadLeagueRosters(payload) {
+  await restartCurrentGame(() => loadLeagueRosters(payload), initialSetup.value);
+}
+
 async function handlePlayAgain() {
+  if (gameState.value?.league_rosters?.player_roster_id) {
+    const roster = gameState.value.league_rosters;
+    await handleLoadLeagueRosters({
+      run_id: gameState.value.run_id,
+      policy_name: gameState.value.unified_policy_name,
+      league_sha256: roster.sha256,
+      player_roster_id: roster.player_roster_id,
+      opponent_roster_id: roster.opponent_roster_id,
+    });
+    return;
+  }
   const startTemplateOptions = getRandomStartTemplateOptionsFromControls();
   const currentMultiPossessionLimit = Number(gameState.value?.multi_possession_limit);
   const canRestartCurrentMultiPossessionGame = (
@@ -3906,7 +3966,6 @@ async function handleMultiPossessionLimitRequested(requested, { forceRestart = f
 
   // This is an episode-length setting, not a policy or court change. Restart
   // the current game in-place so a prepared Fast Mode JIT kernel stays warm.
-  const sessionId = ++gameSessionId;
   const nextSetup = {
     ...initialSetup.value,
     multiPossessionLimit: parsed,
@@ -3914,6 +3973,14 @@ async function handleMultiPossessionLimitRequested(requested, { forceRestart = f
     checkDeadlineSteps: checkDeadline,
     checkSetupSteps: checkSetup,
   };
+  await restartCurrentGame(
+    () => setMultiPossessionLimit(parsed, restartMode, checkDeadline, checkSetup),
+    nextSetup,
+  );
+}
+
+async function restartCurrentGame(makeRequest, nextSetup) {
+  const sessionId = ++gameSessionId;
   stopSelfPlay();
   cancelReplayAnimation();
   isLoading.value = true;
@@ -3935,15 +4002,10 @@ async function handleMultiPossessionLimitRequested(requested, { forceRestart = f
   isManualStepping.value = false;
   clearReboundPreview();
   try {
-    const response = await setMultiPossessionLimit(
-      parsed,
-      restartMode,
-      checkDeadline,
-      checkSetup,
-    );
+    const response = await makeRequest();
     if (sessionId !== gameSessionId) return;
     if (response.status !== 'success' || !response.state) {
-      throw new Error(response.message || 'Failed to restart multi-possession game.');
+      throw new Error(response.message || 'Failed to start a new game.');
     }
     gameState.value = response.state;
     gameHistory.value = [cloneState(response.state)];
@@ -3954,7 +4016,7 @@ async function handleMultiPossessionLimitRequested(requested, { forceRestart = f
   } catch (err) {
     if (sessionId !== gameSessionId) return;
     error.value = err.message;
-    console.error('[App] Failed to change possession limit:', err);
+    console.error('[App] Failed to restart game:', err);
   } finally {
     if (sessionId === gameSessionId) isLoading.value = false;
   }
@@ -4146,8 +4208,8 @@ onBeforeUnmount(() => {
           <template v-if="activeControlsTab !== 'playbook' && (showShotChartSelector || showSankeySelector)">
             <label>Side:</label>
             <select v-model="evalVisualizationTeam">
-              <option value="player">Player</option>
-              <option value="ai">AI</option>
+              <option value="player">{{ teamNames.player }}</option>
+              <option value="ai">{{ teamNames.ai }}</option>
             </select>
           </template>
           <template v-if="activeControlsTab !== 'playbook' && showShotChartSelector">
@@ -4254,6 +4316,11 @@ onBeforeUnmount(() => {
         <GameBoard 
           :key="boardRenderKey"
           ref="gameBoardRef"
+          :allow3d="true"
+          :animation-paused="isReplayPaused"
+          :animation-duration="isSelfPlaying ? Math.max(120, Number(selfPlayStepIntervalMs) || 0) : moveTransitionMs"
+          :capture-progress="threeProgressForCapture"
+          :capture-time-ms="threeTimeForCapture"
           :game-history="boardGameHistory" 
           :show-ghost-trails="showGhostTrails"
           :player-ai="aiMode"
@@ -4383,6 +4450,12 @@ onBeforeUnmount(() => {
           ref="controlsRef"
         />
 
+        <TrainingLeagueRosters
+          v-if="gameState && !isBoardEditingMode"
+          :game-state="gameState"
+          :disabled="isLoading || isStepRunning || isBallHolderUpdating || isSelfPlaying || selfPlayStarting || isReplaying || isEvaluating || isPolicySwapping || liveButtonsDisabled"
+          @load="handleLoadLeagueRosters"
+        />
         <div class="action-buttons">
           <button 
             @click="controlsRef?.submitActions?.()" 
@@ -4521,7 +4594,7 @@ onBeforeUnmount(() => {
           <div class="save-episode-row">
             <label class="gif-detail-control" for="episode-export-format">
               Format
-              <select id="episode-export-format" v-model="episodeExportFormat">
+              <select id="episode-export-format" :disabled="isSavingEpisode" v-model="episodeExportFormat">
                 <option value="mp4">MP4 video</option>
                 <option value="gif">GIF animation</option>
               </select>
@@ -4554,18 +4627,20 @@ onBeforeUnmount(() => {
                 max="3840"
                 step="10"
                 v-model.number="gifWidthPx"
+                :disabled="isSavingEpisode"
               />
               <span>px</span>
             </label>
             <label class="gif-detail-control" for="gif-detail-select">
               Animation detail
-              <select id="gif-detail-select" v-model="gifAnimationDetail">
+              <select id="gif-detail-select" :disabled="isSavingEpisode" v-model="gifAnimationDetail">
                 <option value="fast">Fast</option>
                 <option value="standard">Standard</option>
                 <option value="smooth">Smooth</option>
               </select>
             </label>
-            <button @click="handleSaveEpisode" class="save-episode-button" :disabled="isSavingEpisode">
+            <button v-if="isSavingEpisode" type="button" @click="cancelEpisodeExport = true" :disabled="cancelEpisodeExport || episodeEncoding" :title="episodeEncoding ? 'Encoding is finishing' : 'Cancel frame capture and upload'">Cancel export</button>
+            <button @click="handleSaveEpisode" class="save-episode-button" :disabled="isSavingEpisode || isSelfPlaying || selfPlayStarting || isStepRunning" :title="isSelfPlaying ? 'Pause self-play before exporting' : 'Export the selected recorded frames'">
               {{ isSavingEpisode ? episodeSaveProgress : `Save ${episodeExportFormat.toUpperCase()}` }}
             </button>
           </div>
@@ -4649,7 +4724,7 @@ onBeforeUnmount(() => {
         </div>
 
         <KeyboardLegend />
-        <PlayByPlayPanel :rows="devPlayByPlay" />
+        <PlayByPlayPanel :rows="devPlayByPlay" :game-state="gameState" />
 
       </div>
       </div>

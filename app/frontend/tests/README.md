@@ -83,3 +83,33 @@ length cumulatively, without ever constructing such a string:
 ```sh
 node --test app/frontend/tests/episode-export.test.mjs
 ```
+
+## 3D court
+
+`three-clock-browser.mjs` checks the basket-mounted game/shot clocks against the
+scoreboard, overtime, zero, possession mode, replay and captured frames.
+
+`three-live-browser.mjs` reproduces the App's per-step roster-label updates and
+asserts intermediate poses, pause/resume, and deterministic capture after live
+playback. With the isolated fixture server on port 5181, run
+`node tests/three-live-browser.mjs`. Set `PLAYWRIGHT_MODULE` to an installed
+Playwright module path and `CHROME_PATH` to Chrome if they are not available
+through the usual package/browser installation. `THREE_TEST_URL` overrides the
+fixture server URL. This check never steps or resets the live game.
+
+`three-presentation.test.mjs` also checks shot-contest eligibility, pre-shot team
+and position handling, and cosmetic swipe timing. `three-defense-browser.mjs`
+checks actual hand positions for contests, spread arms and one-arm swipes, plus
+repeatable geometry and exported PNGs, using the same isolated fixture server.
+
+`three-policy.test.mjs` checks policy label values, action masks, missing data,
+and collision layout. `three-policy-browser.mjs` uses the same isolated server
+to check live versus recorded probabilities, shooting percentages, global and
+per-avatar toggles, paused camera movement, and captured overlay frames.
+
+Open `/tests/three-court.html` on the isolated capture Vite server. Select
+**Court → 3D**; its event buttons exercise the real board without a game backend.
+The `threeTest` browser helper provides `set(kind, playerCount)`, `advance(t)`,
+`pause(boolean)`, `state()`, `load(recordedStates)` and `export('mp4' | 'gif')`.
+Use an isolated media server for exports. See `docs/dev_3d_court.md` for the state
+contract, exact verification scope and measured rendering limitations.

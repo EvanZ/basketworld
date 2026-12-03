@@ -13,15 +13,16 @@ def candidates():
     ]
 
 
+@pytest.mark.parametrize("exponent", [1.0, 4.0])
 @pytest.mark.parametrize("alpha", [0, 0.25, 0.5, 1])
 @pytest.mark.parametrize("epsilon", [0, 0.1, 1])
-def test_probability_formula(alpha, epsilon):
+def test_probability_formula(alpha, epsilon, exponent):
     w = np.array([0.1, 0.5, 0.9])
-    even, hard = w * (1 - w), (1 - w) ** 2
+    even, hard = (w * (1 - w)) ** exponent, (1 - w) ** 2
     expected = (1 - epsilon) * (
         (1 - alpha) * even / even.sum() + alpha * hard / hard.sum()
     ) + epsilon / 3
-    np.testing.assert_allclose(probabilities(w, alpha, epsilon), expected, rtol=1e-6)
+    np.testing.assert_allclose(probabilities(w, alpha, epsilon, exponent), expected, rtol=1e-6)
 
 
 def test_probability_fallbacks_and_validation():
@@ -187,7 +188,7 @@ def test_checkpoint_payload_retains_estimator_and_sampling_configuration():
 
     state = PFSPState()
     state.observe("self_u100", "sampled", [1], update=3, role="offense")
-    config = {"mode": "pfsp", "alpha": 0.5, "epsilon": 0.1}
+    config = {"mode": "pfsp", "alpha": 0.5, "epsilon": 0.1, "exponent": 4.0}
     payload = build_checkpoint_payload(
         update_index=3,
         trainer_config={},
@@ -410,3 +411,24 @@ def test_legacy_resume_initializes_only_new_possession_counters():
     assert "pfsp/ppp_allowed/self_u100/sampled" not in metrics
     assert metrics["pfsp/ppp_tracking_start_update/self_u100/sampled"] == 20
     assert metrics["pfsp/win_rate_games/self_u100/sampled"] == 2
+
+
+@pytest.mark.parametrize("exponent", [0, -1, float("nan"), float("inf"), -float("inf")])
+def test_invalid_exponents_rejected_even_without_candidates(exponent):
+    with pytest.raises(ValueError, match="exponent"):
+        probabilities([], .5, .1, exponent)
+
+
+def test_sharpening_preserves_hard_component_and_exploration():
+    p = [.5, .8, .2]
+    baseline = probabilities(p, 0, 0)
+    sharper = probabilities(p, 0, 0, 4)
+    assert sharper[0] / sharper[1] == pytest.approx((baseline[0] / baseline[1]) ** 4)
+    np.testing.assert_array_equal(probabilities(p, 1, .1, 4), probabilities(p, 1, .1))
+    np.testing.assert_allclose(probabilities(p, 0, .1, 1e6), [.9 + .1/3, .1/3, .1/3])
+    state = PFSPState()
+    for update, score in [(100, 0), (500, 1), (1000, .5)]:
+        state.observe(f"self_u{update}", "sampled", [score] * 10, update=1, role="offense")
+    distribution, metrics = state.sampling_snapshot(candidates(), update=1, alpha=.5, epsilon=.1, exponent=4)
+    estimates = [metrics[f"pfsp/w/self_u{u}/sampled"] for u in (100, 500, 1000)]
+    np.testing.assert_array_equal(distribution[0], probabilities(estimates, .5, .1, 4))

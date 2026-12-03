@@ -120,6 +120,7 @@ def build_checkpoint_payload(
             "rng_state": dict(pool_state.get("rng_state", {})),
             "enabled": bool(pool_state.get("enabled", False)),
             "pfsp_state": pool_state.get("pfsp_state"),
+            "roster_pfsp_state": pool_state.get("roster_pfsp_state"),
             "sampling_config": pool_state.get("sampling_config"),
             "cache_state": pool_state.get("cache_state"),
         }

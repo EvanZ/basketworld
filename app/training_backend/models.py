@@ -52,10 +52,17 @@ class TrainingRunConfig(BaseModel):
     roster_source: Literal["random", "league"] = "random"
     league_team_probability: float = Field(default=0.75, ge=0, le=1, allow_inf_nan=False)
     league_reference: LeagueReference | None = None
+    roster_matchmaking: Literal['uniform', 'pfsp'] = 'uniform'
+    roster_pfsp_exponent: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    roster_pfsp_epsilon: float = Field(default=.10, ge=0, le=1, allow_inf_nan=False)
+    roster_pfsp_half_life_updates: float = Field(default=500., gt=0, allow_inf_nan=False)
+    roster_pfsp_max_effective_games: float = Field(default=256., gt=0, allow_inf_nan=False)
     overrides: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_roster_source(self):
+        if self.roster_matchmaking == 'pfsp' and self.roster_source != 'league':
+            raise ValueError('Roster PFSP requires selecting League + fresh teams.')
         if self.roster_source == "league" and self.league_reference is None:
             raise ValueError("Select a published league version for league training.")
         if self.roster_source == "random" and self.league_reference is not None:

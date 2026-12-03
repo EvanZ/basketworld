@@ -169,6 +169,7 @@ APPLICATION_PRESET_VALUES: dict[str, Any] = {
     "opponent_pool_size": 600,
     "opponent_snapshot_every_updates": 50,
     "opponent_pool_sampling": "recency",
+    "opponent_pfsp_exponent": 1.0,
     "opponent_pfsp_alpha": 0.5,
     "opponent_pfsp_epsilon": 0.1,
     "pass_interception_model": "reaction",

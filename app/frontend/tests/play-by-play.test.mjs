@@ -11,6 +11,20 @@ const initial = {
 };
 const step = (results, extra = {}) => ({ ...initial, game_clock_remaining: 299, last_action_results: results, ...extra });
 
+test('league identities use saved jerseys and stable teams after possession changes', () => {
+  const rows = playByPlayForStep(step({ shots: {
+    0: { distance: 1, success: true, assist_full: true, assist_passer_id: 1 },
+  } }, {
+    offense_ids: [2, 3], defense_ids: [0, 1],
+    league_rosters: {
+      teams: { team_a: { name: 'Portland Wolves' }, team_b: { name: 'Austin Comets' } },
+      players: { 0: { name: 'Sam Lane', jersey_number: 42 }, 1: { name: 'Pat Fox', jersey_number: 0 } },
+    },
+  }), initial);
+  assert.equal(rows[0].team, 'Portland Wolves');
+  assert.equal(rows[0].event, 'Layup by #42 Sam Lane from 1 hex: made. Assist: #0 Pat Fox.');
+});
+
 test('shot types, hex distances, outcomes and completed assists are recorded', () => {
   const rows = playByPlayForStep(step({ shots: {
     0: { is_dunk: true, distance: 0, success: true, assist_full: true, assist_passer_id: 1 },

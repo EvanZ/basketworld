@@ -62,6 +62,11 @@ def build_halfcourt_multi_possession_preview(
         **application_preset_values(repo_root),
         **config.overrides,
         "roster_source": config.roster_source,
+        "roster_matchmaking": config.roster_matchmaking,
+        "roster_pfsp_exponent": config.roster_pfsp_exponent,
+        "roster_pfsp_epsilon": config.roster_pfsp_epsilon,
+        "roster_pfsp_half_life_updates": config.roster_pfsp_half_life_updates,
+        "roster_pfsp_max_effective_games": config.roster_pfsp_max_effective_games,
         "league_team_probability": config.league_team_probability,
         "league_snapshot_path": str(run_dir / "league.json") if config.roster_source == "league" else "",
         "policy_seed": config.policy_seed,
@@ -91,6 +96,8 @@ def build_halfcourt_multi_possession_preview(
         values["resume_checkpoint"] = str(resume_checkpoint)
     if mlflow_resume_run_id:
         values["mlflow_resume_run_id"] = str(mlflow_resume_run_id)
+    from basketworld_jax.train.roster_pfsp import config_values as roster_pfsp_config
+    roster_pfsp_config(values)
     trainer_argv = compile_config_values(values, schema, require_editable=False)
     # Fail invalid PFSP controls at preview/save time, before launching a worker.
     from basketworld_jax.train.pfsp import probabilities
@@ -103,7 +110,8 @@ def build_halfcourt_multi_possession_preview(
         disabled=values.get("disable_opponent_pool", False),
     )
     probabilities([], float(values.get("opponent_pfsp_alpha", 0.5)),
-                  float(values.get("opponent_pfsp_epsilon", 0.1)))
+                  float(values.get("opponent_pfsp_epsilon", 0.1)),
+                  float(values.get("opponent_pfsp_exponent", 1.0)))
     if values.get("opponent_pool_sampling") == "pfsp" and (
         not values.get("enable_multi_possession", True) or values.get("disable_opponent_pool", False)
     ):

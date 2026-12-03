@@ -187,6 +187,14 @@ class SetIntentStateRequest(BaseModel):
     intent_age: int
 
 
+class LoadLeagueRostersRequest(BaseModel):
+    run_id: str
+    policy_name: str
+    league_sha256: str | None = None
+    player_roster_id: str | None = None
+    opponent_roster_id: str | None = None
+
+
 class StartSelfPlayRequest(BaseModel):
     template_id: str | None = None
     template_mirrored: bool | None = None

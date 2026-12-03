@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from basketworld_jax.train.roster_pfsp import RosterPFSP, DEFAULTS as ROSTER_PFSP_DEFAULTS, config_values as roster_pfsp_config
 from basketworld_jax.roster_sampling import (training_league, compile_league, evaluation_static, flush_roster_metrics, roster_contract, validate_roster_resume, METRICS as ROSTER_METRICS)
 
 import argparse
@@ -492,6 +493,11 @@ def build_train_parser():
     parser = build_parser("JAX trainer: reduced actor-critic + compiled rollout path.")
     _suppress_legacy_opponent_help(parser)
     parser.set_defaults(**TRAIN_FROZEN_VALUES)
+    parser.add_argument('--roster-matchmaking', choices=('uniform', 'pfsp'), default='uniform', help='Opponent roster selection within a saved league.')
+    parser.add_argument('--roster-pfsp-exponent', type=float, default=1.0, help='Competitive roster weighting exponent: 1 preserves existing behavior; larger values favor closer matchups. Must be finite and positive.')
+    parser.add_argument('--roster-pfsp-epsilon', type=float, default=.10, help='Uniform exploration fraction for roster PFSP.')
+    parser.add_argument('--roster-pfsp-half-life-updates', type=float, default=500., help='Roster matchup evidence half-life in training updates.')
+    parser.add_argument('--roster-pfsp-max-effective-games', type=float, default=256., help='Maximum decay-weighted evidence per roster pairing.')
     parser.add_argument('--roster-source', choices=('random', 'league'), default='random', help='Use random teams or the selected league with fresh teams.')
     parser.add_argument('--league-team-probability', type=float, default=.75, help='Independent per-team probability of choosing a saved league roster (0 to 1).')
     parser.add_argument('--league-snapshot-path', default='', help='Path to the immutable published league JSON used by this run.')
@@ -1693,7 +1699,7 @@ def _config_category(dest: str) -> str:
 def build_train_config_schema(args) -> list[dict[str, Any]]:
     parser = build_train_parser()
     app_internal = {
-        "roster_source", "league_team_probability", "league_snapshot_path",
+        "roster_source", "league_team_probability", "league_snapshot_path", *ROSTER_PFSP_DEFAULTS,
         "run_train_loop",
         "dump_config_schema",
         "checkpoint_dir",
@@ -1817,9 +1823,12 @@ def validate_train_args(args) -> None:
             disabled=getattr(args, "disable_opponent_pool", False),
         )
         pfsp_probabilities([], float(getattr(args, "opponent_pfsp_alpha", 0.5)),
-                           float(getattr(args, "opponent_pfsp_epsilon", 0.1)))
+                           float(getattr(args, "opponent_pfsp_epsilon", 0.1)),
+                           float(getattr(args, "opponent_pfsp_exponent", 1.0)))
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    if args.roster_matchmaking == 'pfsp' and not getattr(args, 'enable_multi_possession', False):
+        raise SystemExit('Roster PFSP requires full multi-possession games.')
     if getattr(args, "opponent_pool_sampling", "recency") == "pfsp":
         if not getattr(args, "enable_multi_possession", False) or getattr(args, "disable_opponent_pool", False):
             raise SystemExit("PFSP requires multi-possession games and an enabled opponent pool.")
@@ -4478,6 +4487,7 @@ def _log_mlflow_params(
         "jax/opponent_pool_sampling": str(
             getattr(args, "opponent_pool_sampling", "recency")
         ),
+        "jax/opponent_pfsp_exponent": float(getattr(args, "opponent_pfsp_exponent", 1.0)),
         "jax/opponent_pfsp_alpha": float(getattr(args, "opponent_pfsp_alpha", 0.5)),
         "jax/opponent_pfsp_epsilon": float(getattr(args, "opponent_pfsp_epsilon", 0.1)),
         "jax/opponent_pool_beta": float(getattr(args, "opponent_pool_beta", 0.7)),
@@ -7878,6 +7888,7 @@ def run_training_loop(args) -> dict[str, Any]:
     pfsp_state = PFSPState() if pfsp_enabled else None
     sampling_config = {
         "mode": getattr(args, "opponent_pool_sampling", "recency"),
+        "exponent": float(getattr(args, "opponent_pfsp_exponent", 1.0)),
         "alpha": float(getattr(args, "opponent_pfsp_alpha", 0.5)),
         "epsilon": float(getattr(args, "opponent_pfsp_epsilon", 0.1)),
     }
@@ -8121,6 +8132,8 @@ def run_training_loop(args) -> dict[str, Any]:
         if pfsp_enabled:
             pool = restored_opponent_pool or {}
             saved_config = pool.get("sampling_config")
+            if saved_config:
+                saved_config = {"exponent": 1.0, **saved_config}
             if saved_config and saved_config != sampling_config:
                 raise SystemExit("PFSP sampling config differs from the resume checkpoint.")
             if pool.get("pfsp_state") is None:
@@ -8356,6 +8369,27 @@ def run_training_loop(args) -> dict[str, Any]:
         opponent_params = grouped_opponent_params = None
     cached_candidate_params = None
     cached_candidate_count = -1
+    roster_matchmaker = None
+    if args.roster_matchmaking == 'pfsp':
+        restored_roster_pfsp = ((checkpoint_payload.get('opponent_pool_state') or {}).get('roster_pfsp_state')
+                               if resume_checkpoint else None)
+        if resume_checkpoint and restored_roster_pfsp is None:
+            raise SystemExit('Resume checkpoint lacks roster PFSP state; start a new run to enable PFSP.')
+        roster_matchmaker = RosterPFSP(args._league_snapshot, roster_pfsp_config(args), restored_roster_pfsp)
+        if resume_checkpoint and not pinned_opponent_pool_enabled:
+            saved_modes = (checkpoint_payload.get('opponent_pool_state') or {}).get('deterministic_modes', {})
+            if any(role not in saved_modes for role in TRAINING_ROLES):
+                raise SystemExit('Roster PFSP checkpoint lacks pinned opponent action modes.')
+            opponent_deterministic_modes = {role: jnp.asarray(saved_modes[role], dtype=jnp.bool_) for role in TRAINING_ROLES}
+        if not pinned_opponent_pool_enabled and opponent_params is None and grouped_opponent_params is None:
+            opponent_deterministic_modes = {role: jnp.zeros_like(v) for role, v in opponent_deterministic_modes.items()}
+
+        if not resume_checkpoint:
+            initial_roster_probs = roster_matchmaker.probabilities()
+            for role in TRAINING_ROLES:
+                roster_matchmaker.assignments(current_states[role].roster_ids, opponent_deterministic_modes[role],
+                    initial_roster_probs, update=0, learner_side=0 if role == 'offense' else 1)
+        roster_matchmaker.publish(checkpoint_dir)
     cumulative_episode_usage = _init_cumulative_episode_usage(last_metrics)
 
     mlflow, mlflow_context = _maybe_start_mlflow_run(args, mode="train")
@@ -8447,6 +8481,13 @@ def run_training_loop(args) -> dict[str, Any]:
                 )
                 for role in TRAINING_ROLES
             }
+            if roster_matchmaker is not None:
+                roster_matchmaker.advance(update_idx)
+                roster_probabilities = roster_matchmaker.probabilities()
+                active_statics = {role: value._replace(
+                    roster_pfsp_probabilities=jnp.asarray(roster_probabilities),
+                    roster_update=jnp.asarray(update_idx, jnp.int32))
+                    for role, value in active_statics.items()}
             # Same-policy deployment evaluation has no older checkpoint, so it
             # uses this update's active game rules. Policy matchups select a
             # shared older-checkpoint context at evaluation time below.
@@ -8490,6 +8531,7 @@ def run_training_loop(args) -> dict[str, Any]:
                 pfsp_probs, pfsp_sampling_metrics = pfsp_state.sampling_snapshot(
                     opponent_candidates, update=update_idx,
                     alpha=sampling_config["alpha"], epsilon=sampling_config["epsilon"],
+                    exponent=sampling_config["exponent"],
                 )
                 if pinned_candidate_params is not None:
                     pinned_candidate_probs = jnp.asarray(pfsp_probs)
@@ -8585,6 +8627,19 @@ def run_training_loop(args) -> dict[str, Any]:
                         float(opponent_deterministic_episode_prob),
                     )
             block_until_ready_tree(role_rollouts)
+            if roster_matchmaker is not None:
+                if pinned_candidate_params is not None:
+                    roster_policy_infos = [dict(c['info']) for c in opponent_candidates]
+                elif opponent_params is not None:
+                    roster_policy_infos = [dict(active_opponent_info or {})]
+                elif grouped_opponent_params is not None:
+                    roster_policy_infos = list((active_opponent_info or {}).get('groups', []))
+                else:
+                    roster_policy_infos = []
+                roster_matchmaker.observe_rollouts(
+                    {role: role_rollouts[role].trajectory for role in TRAINING_ROLES},
+                    roster_probabilities, update=update_idx,
+                    candidates={role: roster_policy_infos for role in TRAINING_ROLES})
             if snapshot_cache is not None:
                 snapshot_cache.observe_rollouts(
                     {role: role_rollouts[role].trajectory for role in TRAINING_ROLES},
@@ -9020,14 +9075,20 @@ def run_training_loop(args) -> dict[str, Any]:
                         role_reset_key, int(args.kernel_batch_size)
                     )
                     current_states[role] = reset_batch_minimal(
-                        active_statics[role], reset_keys, jax, jnp, roster_state=prior_states[role]
+                        active_statics[role], reset_keys, jax, jnp, roster_state=prior_states[role],
+                        opponent_modes=opponent_deterministic_modes[role]
                     )
+                    if roster_matchmaker is not None:
+                        roster_matchmaker.assignments(current_states[role].roster_ids, opponent_deterministic_modes[role],
+                            roster_probabilities, update=update_idx, learner_side=0 if role == 'offense' else 1)
                 block_until_ready_tree(current_states)
             else:
                 current_states = {
                     role: role_rollouts[role].final_state for role in TRAINING_ROLES
                 }
 
+            if roster_matchmaker is not None and update_idx % 10 == 0:
+                roster_matchmaker.publish(checkpoint_dir)
             block_metric_accumulator.consume(rollout_out.trajectory)
             last_metrics = summarize_training_step(
                 rollout_out,
@@ -9860,9 +9921,13 @@ def run_training_loop(args) -> dict[str, Any]:
                         sampling_config=sampling_config,
                         snapshot_cache=snapshot_cache,
                     )
-                    if pinned_opponent_pool_enabled
+                    if pinned_opponent_pool_enabled or roster_matchmaker is not None
                     else None
                 )
+                if roster_matchmaker is not None:
+                    opponent_pool_checkpoint_state = dict(opponent_pool_checkpoint_state or {'enabled': False})
+                    opponent_pool_checkpoint_state['roster_pfsp_state'] = roster_matchmaker.payload()
+                    roster_matchmaker.publish(checkpoint_dir)
                 intent_discriminator_state = None
                 if intent_disc_enabled and intent_disc_spec is not None:
                     intent_discriminator_state = {

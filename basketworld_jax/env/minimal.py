@@ -475,6 +475,8 @@ class KernelStatic(NamedTuple):
 
     league_pool: Any = None
     league_team_probability: Any = None
+    roster_pfsp_probabilities: Any = None
+    roster_update: Any = None
 
 
 class KernelState(NamedTuple):
@@ -571,6 +573,8 @@ class KernelState(NamedTuple):
     roster_ids: Any = None
     roster_counts: Any = None
     roster_seen: Any = None
+    roster_selection_probability: Any = None
+    roster_assignment_update: Any = None
 
 
 class StepBatchOutput(NamedTuple):
@@ -984,6 +988,8 @@ def stack_state_snapshots(
     xp,
 ) -> KernelState:
     return KernelState(
+        roster_selection_probability=xp.zeros((len(snapshots),), dtype=xp.float32),
+        roster_assignment_update=xp.zeros((len(snapshots),), dtype=xp.int32),
         roster_rng=xp.zeros((len(snapshots), 2), dtype=xp.uint32),
         roster_ids=xp.full((len(snapshots), 2), -1, dtype=xp.int32),
         roster_counts=xp.zeros((len(snapshots), 3), dtype=xp.int32),
@@ -8866,6 +8872,8 @@ def _reset_single_minimal(static: KernelStatic, key, jax, jnp):
         jax.random.fold_in(key, 108), shape=(n_players,), dtype=jnp.float32,
     )
     initial_state = KernelState(
+        roster_selection_probability=jnp.asarray(0., dtype=jnp.float32),
+        roster_assignment_update=jnp.asarray(0, dtype=jnp.int32),
         roster_rng=jnp.zeros((2,), dtype=jnp.uint32),
         roster_ids=jnp.full((2,), -1, dtype=jnp.int32),
         roster_counts=jnp.zeros((3,), dtype=jnp.int32),
@@ -8977,7 +8985,7 @@ def _reset_single_minimal(static: KernelStatic, key, jax, jnp):
     )
 
 
-def reset_batch_minimal(static: KernelStatic, rng_keys, jax, jnp, roster_state=None):
+def reset_batch_minimal(static: KernelStatic, rng_keys, jax, jnp, roster_state=None, opponent_modes=None):
     state = jax.vmap(lambda key: _reset_single_minimal(static, key, jax, jnp))(rng_keys)
     if static.league_pool is None:
         return state
@@ -8986,7 +8994,8 @@ def reset_batch_minimal(static: KernelStatic, rng_keys, jax, jnp, roster_state=N
             if roster_state is None else roster_state.roster_rng)
     counts = state.roster_counts if roster_state is None else roster_state.roster_counts
     seen = state.roster_seen if roster_state is None else roster_state.roster_seen
-    return jax.vmap(lambda s, k, c, v: assign_rosters(static, s, k, c, v, jax, jnp))(state, keys, counts, seen)
+    modes = jnp.zeros(rng_keys.shape[0], dtype=jnp.int32) if opponent_modes is None else opponent_modes
+    return jax.vmap(lambda s, k, c, v, m: assign_rosters(static, s, k, c, v, jax, jnp, m))(state, keys, counts, seen, modes)
 
 
 def sample_state_batch(args, xp) -> tuple[KernelStatic, KernelState]:

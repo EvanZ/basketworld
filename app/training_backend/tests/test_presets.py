@@ -13,6 +13,7 @@ from app.training_backend.presets import (
 def test_pfsp_controls_survive_create_copy_and_resume_preview(tmp_path):
     overrides = {
         "opponent_pool_sampling": "pfsp",
+        "opponent_pfsp_exponent": 4.0,
         "opponent_pfsp_alpha": 0.75,
         "opponent_pfsp_epsilon": 0.2,
         "opponent_snapshot_every_updates": 50,
@@ -364,3 +365,11 @@ def test_shot_rule_round_trips_through_saved_config_and_preview(tmp_path, enable
                      if f["name"] == "prefer_higher_percentage_shot")
         assert field["editable"]
         assert field["value"] is enabled
+
+
+@pytest.mark.parametrize('value', [0, -1, float('nan'), float('inf')])
+def test_checkpoint_exponent_validation_at_preview(tmp_path, value):
+    config = TrainingRunConfig(overrides={'opponent_pfsp_exponent': value})
+    with pytest.raises(ValueError, match='exponent'):
+        build_halfcourt_multi_possession_preview(config=config,
+            run_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', repo_root=tmp_path, data_dir=tmp_path/'data')

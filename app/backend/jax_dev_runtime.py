@@ -576,6 +576,8 @@ class JaxDevRuntime:
         self.role_flag_offense = float(role_flag_offense)
         self.role_flag_defense = float(role_flag_defense)
         self.required_params = copy.deepcopy(required_params)
+        self.league_roster_updates = None
+        self.league_roster_identity = {}
         self.env_params = copy.deepcopy(env_params)
         self.environment_config = self._build_environment_config()
         self.environment = self._build_environment_view()
@@ -1209,6 +1211,10 @@ class JaxDevRuntime:
     ) -> dict[str, Any]:
         key = self.jax.random.PRNGKey(int(seed or 0)) if seed is not None else self._next_key()
         self.state = reset_batch_minimal(self.static, self.jnp.asarray([key]), self.jax, self.jnp)
+        if self.league_roster_updates is not None:
+            self.state = self.state._replace(**{
+                key: self.jnp.asarray(value) for key, value in self.league_roster_updates.items()
+            })
         template_metadata = self._apply_forced_template(
             template_id=template_id,
             template_mirrored=template_mirrored,
@@ -1272,6 +1278,7 @@ class JaxDevRuntime:
             totals["tov"] += int(self._box_score_unattributed_turnovers[team_key])
             return {
                 "team": team_key,
+                "name": self.league_roster_identity.get("teams", {}).get(team_key, {}).get("name"),
                 "score": int(round(float(score))),
                 "unattributed_points": int(round(float(score))) - player_points,
                 "unattributed_turnovers": int(
@@ -2173,6 +2180,32 @@ class JaxDevRuntime:
             str(pid): {key: float(values[pid]) for key, values in arrays.items()}
             for pid in range(self.n_players)
         }
+
+    def _appearance_skill_distributions(self) -> dict[str, dict]:
+        """Read-only sampling metadata for cosmetic avatar normalization."""
+        config = self.environment_config
+        result = {}
+        for descriptor in ACTIVE_PLAYER_SKILL_REGISTRY.descriptors:
+            defaults = dict(descriptor.sampling_defaults)
+            if descriptor.key == "rim_protection":
+                result[descriptor.key] = {
+                    "type": "rim_beta", "enabled": bool(config.rim_protection_enabled),
+                    "alpha": float(config.rim_protection_beta_alpha),
+                    "beta": float(config.rim_protection_beta_beta),
+                    "maximum": float(config.rim_protection_block_distribution_max),
+                    "reference": float(config.rim_protection_skill_block_reference),
+                }
+            elif descriptor.key == "rebound" and str(config.rebound_skill_sampling_mode) != "gaussian":
+                # Specialist mixtures use the UI's tie-aware empirical ranks.
+                result[descriptor.key] = {"type": "empirical"}
+            else:
+                result[descriptor.key] = {
+                    "type": "normal",
+                    "mean": float(getattr(config, defaults.get("mean_field", ""), defaults.get("default_mean", 0.0))),
+                    "std": float(getattr(config, defaults.get("std_field", ""), defaults.get("default_std", 0.0))),
+                    "enabled": descriptor.key != "contested_shooting" or bool(config.contested_shooting_enabled),
+                }
+        return result
 
     def _sync_environment(self) -> None:
         env = self.environment
@@ -3579,6 +3612,7 @@ class JaxDevRuntime:
             getattr(game_state, "mlflow_env_optional_defaults", {}) or {}
         )
         self._fast_episode_metadata_cache = {
+            "league_rosters": copy.deepcopy(self.league_roster_identity),
             "episode_parameters": {
                 "required_environment": copy.deepcopy(self.required_params),
                 "environment": copy.deepcopy(self.env_params),
@@ -3609,6 +3643,7 @@ class JaxDevRuntime:
                 for pid in range(self.n_players)
             },
             "player_episode_skills": self._episode_skill_payload(),
+            "player_skill_distributions": self._appearance_skill_distributions(),
             "shot_defense_parameters": shot_defense_values(self.environment_config),
             "shot_params": shot_params,
             "rebound_runtime": rebound_runtime,
@@ -3868,6 +3903,7 @@ class JaxDevRuntime:
                     legal_inbound_entry_positions.append([int(origin[0] + dq), int(origin[1] + dr)])
 
         state = {
+            "league_rosters": copy.deepcopy(self.league_roster_identity),
             "fast_mode": True,
             "players_per_side": int(self.environment.players_per_side or 3),
             "players": int(self.environment.players_per_side or 3),
@@ -4256,6 +4292,7 @@ class JaxDevRuntime:
                     legal_inbound_entry_positions.append([int(origin[0] + dq), int(origin[1] + dr)])
 
         state = {
+            "league_rosters": copy.deepcopy(self.league_roster_identity),
             "players_per_side": int(self.environment.players_per_side or 3),
             "players": int(self.environment.players_per_side or 3),
             "positions": positions,
@@ -4476,6 +4513,7 @@ class JaxDevRuntime:
             "player_rebound_skills": player_rebound_skills,
             "player_rebound_skill_specialists": player_rebound_skill_specialists,
             "player_episode_skills": player_episode_skills,
+            "player_skill_distributions": self._appearance_skill_distributions(),
             "shot_defense_parameters": shot_defense_values(self.environment_config),
             # Preserve legacy field names for the board, while making them the
             # *current* offense/defense in continuous games.
