@@ -11,6 +11,17 @@ const id = (value, n) => value !== null && value !== undefined && Number.isInteg
 const point = (value) => Array.isArray(value) && value.length >= 2 && value.slice(0, 2).every(Number.isFinite);
 const hexDistance = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[0] - b[0] + a[1] - b[1]));
 
+function checkReferee(state, n) {
+  if (!['check_setup', 'awaiting_check'].includes(state?.game_phase) || id(state.ball_holder, n) !== null) return null;
+  const checkPosition = state.check_position || state.ball_position;
+  if (!point(checkPosition)) return null;
+  const ball = axial(checkPosition), basket = axial(state.basket_position || [0, 0]);
+  const facing = heading(ball, basket);
+  const position = [ball[0] - Math.sin(facing) * .42, 0, ball[2] - Math.cos(facing) * .42];
+  ball[1] = 1.18;
+  return { position, facing, ball };
+}
+
 // Legacy replay fallback: pick ONE strongest defender within the kernel's
 // eligibility geometry. Modern snapshots use recorded box-score attribution.
 export function shotContestDefenders(state, positions, shooter, defense) {
@@ -133,6 +144,7 @@ export function buildTransition(state, previous, prior = null, index = 0) {
     : previous ? previous.ball_holder : state?.ball_holder, n);
   const nextHolder = id(state?.ball_holder, n);
   const basket = axial(point(state?.basket_position) ? state.basket_position : [0, 0]);
+  const checkStart = checkReferee(previous || state, n), checkEnd = checkReferee(state, n);
   const loosePosition = (s) => {
     const p = s?.ball_position || (['check_setup', 'awaiting_check'].includes(s?.game_phase) ? s?.check_position : null);
     const value = point(p) ? axial(p) : [...basket]; value[1] = .17; return value;
@@ -170,7 +182,8 @@ export function buildTransition(state, previous, prior = null, index = 0) {
     else if (travel > 0.08) target = end[i];
     return distance(position, target) < 0.05 ? (prior?.facing[i] ?? 0) : heading(position, target);
   });
-  return { state, index, start, end, basket, looseStart: loosePosition(previous || state), looseEnd: loosePosition(state), holder, nextHolder, offense, defense, assignments, shot, rebound, pass,
+  return { state, index, start, end, basket, checkStart, checkEnd,
+    looseStart: checkStart?.ball || loosePosition(previous || state), looseEnd: checkEnd?.ball || loosePosition(state), holder, nextHolder, offense, defense, assignments, shot, rebound, pass,
     facing, startFacing: facing.map((v, i) => prior?.facing[i] ?? v), key,
     reset: Boolean(shot?.success || results.inbounds?.length || results.checks?.length || results.turnovers?.some((t) => t.reason !== 'steal')) };
 }
@@ -274,6 +287,11 @@ export function sampleTransition(plan, progress, physiques = []) {
       : a[1] + (b[1] - a[1]) * u + .15 * Math.sin(Math.PI * u);
     attachment = t < 0.15 ? pass.from : t >= 0.7 ? pass.to : null;
     phase = pass.stolen ? 'steal' : 'pass';
+  } else if (plan.checkStart && plan.nextHolder !== null) {
+    ball = mix(plan.checkStart.ball, handPoint(plan.nextHolder), smooth((t - .2) / .5));
+    attachment = t >= .7 ? plan.nextHolder : null;
+    poses[plan.nextHolder].gesture = t > .35 && t < .85 ? 'catch' : null;
+    phase = 'check';
   } else if (attachment !== null) {
     ball = handPoint(attachment);
   }
@@ -288,7 +306,10 @@ export function sampleTransition(plan, progress, physiques = []) {
   const basketFlash = shot?.success && !shot.blocked && t >= .52
     ? { points: shot.is_three ? 3 : 2, opacity: .65 + .35 * (1 + Math.cos((t - .52) / .48 * Math.PI * 4)) / 2 }
     : null;
-  return { poses, ball, attachment, phase, progress: t, basketFlash };
+  const referee = plan.checkEnd
+    ? (plan.checkStart || t >= .9 ? plan.checkEnd : null)
+    : plan.checkStart && t < .85 ? plan.checkStart : null;
+  return { poses, ball, attachment, phase, progress: t, basketFlash, referee };
 }
 
 export function canDribble(state) {
@@ -304,6 +325,7 @@ export function applyDribble(frame, plan, timeMs, physiques = []) {
   let amount = 1;
   if (plan.shot || plan.rebound) amount = smooth((frame.progress - .94) / .06);
   else if (plan.pass) amount = smooth((frame.progress - .8) / .15);
+  else if (plan.checkStart) amount = smooth((frame.progress - .85) / .15);
   if (!amount) return frame;
   const phase = Math.max(0, timeMs) / 600;
   const body = physiques[player]?.body;

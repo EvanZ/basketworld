@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export const BODY_GEOMETRY_VERSION = 11;
+export const BODY_GEOMETRY_VERSION = 20;
 export const WAIST_PROFILE = { width: .8, depth: .82 };
 
 // Cross-sections along the existing bones. Limb profiles run from the
@@ -22,6 +22,51 @@ function interpolate(profile, t) {
 }
 
 export function bodyGeometry(kind) {
+  if (kind === 'beard') {
+    // Follow the lower face and jaw, rising into sideburns near each ear.
+    // The high front edge stays below the mouth; the back of the neck is bare.
+    const geometry = new THREE.PlaneGeometry(1, 1, 24, 12);
+    const positions = geometry.attributes.position, uv = geometry.attributes.uv;
+    for (let i = 0; i < positions.count; i++) {
+      const phi = uv.getX(i) * Math.PI, front = Math.sin(phi);
+      const top = Math.acos(.17 - .72 * front * front);
+      const theta = THREE.MathUtils.lerp(top, Math.acos(-.98), 1 - uv.getY(i));
+      positions.setXYZ(i, -Math.cos(phi) * Math.sin(theta) * 1.025,
+        Math.cos(theta), front * Math.sin(theta) * 1.025);
+    }
+    geometry.computeVertexNormals(); return geometry;
+  }
+  if (kind === 'hair') {
+    // Follow the scalp with a higher forehead hairline, tapered temples and
+    // lower coverage at the nape. Add volume above the scalp, tapering back
+    // into the skin at the hairline without changing the underlying head.
+    const geometry = new THREE.SphereGeometry(1, 32, 14, 0, Math.PI * 2, 0, Math.PI / 2);
+    const positions = geometry.attributes.position, uv = geometry.attributes.uv;
+    for (let i = 0; i < positions.count; i++) {
+      const phi = uv.getX(i) * Math.PI * 2, front = Math.sin(phi);
+      const hairline = front >= 0 ? .2 + .38 * front * front : .2 + .62 * front;
+      const t = 1 - uv.getY(i), theta = t * Math.acos(hairline);
+      const volume = Math.pow(1 - t, .65), radius = 1.012 + .11 * volume;
+      positions.setXYZ(i, -Math.cos(phi) * Math.sin(theta) * radius,
+        Math.cos(theta) + .1 * volume, front * Math.sin(theta) * radius);
+    }
+    geometry.computeVertexNormals(); return geometry;
+  }
+  if (kind === 'handPalm') {
+    const geometry = new THREE.BoxGeometry(2, 2, 2, 4, 4, 2);
+    const positions = geometry.attributes.position, normals = geometry.attributes.normal;
+    const point = new THREE.Vector3(), core = new THREE.Vector3(), normal = new THREE.Vector3();
+    for (let i = 0; i < positions.count; i++) {
+      point.fromBufferAttribute(positions, i);
+      core.copy(point).clampScalar(-.55, .55);
+      normal.copy(point).sub(core).normalize(); point.copy(core).addScaledVector(normal, .45);
+      positions.setXYZ(i, point.x, point.y, point.z);
+      normals.setXYZ(i, normal.x, normal.y, normal.z);
+    }
+    return geometry;
+  }
+  if (kind === 'handJoint') return new THREE.SphereGeometry(1, 8, 6);
+  if (kind === 'handDigit') return new THREE.CapsuleGeometry(.5, 1, 3, 6).scale(1, .5, 1);
   if (kind === 'jerseyShoulders') {
     // A continuous fabric shoulder panel: outer edge meets the torso's top
     // ellipse, inner edge leaves an open collar around the neck.

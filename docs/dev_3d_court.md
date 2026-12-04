@@ -270,8 +270,32 @@ skill correlations and measurement distributions.
 The renderer positions each joint from these dimensions. Two-bone posing keeps
 arm/leg segment lengths fixed while bending; hand size is included in wingspan.
 Pass, shot, rebound, block and dribble targets use the resulting skeleton.
+Hands have a flattened palm, mirrored thumb and four fingers, with two segments
+per digit. Running uses relaxed curls, guarding/catching/blocking use open palms,
+and contact with the ball uses a cupped grip. Palms face the ball during contact;
+dribbling uses an open hand above the bounce. Shared low-poly geometry remains
+instanced. Poses depend only on the recorded animation frame, so replay and video
+capture reproduce them without an independent animation clock.
+Faces include a small nose, closed mouth and ears. Blond players have blue eyes
+with dark pupils. Hair adds volume over the scalp, tapering at the hairline with
+coverage behind the ears and down to the nape. Alternating player slots wear
+short beards and mustaches matching their hair color, giving half of each
+matchup facial hair without resampling during playback.
 Exports retain the sample and crop out the editor regardless of whether it is
 expanded. These are visual dimensions, not new mechanics or checkpoint settings.
 
-Focused checks: `physique.test.mjs`, `physique-browser.mjs`, existing
+Focused checks: `physique.test.mjs`, `physique-browser.mjs`, `three-hands-browser.mjs`, existing
 `three-live-browser.mjs`, and backend `test_appearance_distributions.py`.
+
+During check setup and while awaiting a check, a striped-shirt referee holds the
+ball above the recorded check location. The official is cosmetic and is not a
+roster player or policy target. A completed check animates the ball into the
+recorded player's hands before dribbling resumes; the referee then disappears.
+The same normalized timeline drives live playback, replay scrubbing and exports.
+Made baskets tug and ripple the net; unblocked misses briefly shake the rim and
+net together. Both effects settle before the next action.
+
+The basketball uses orange pebbled leather with curved dark surface channels,
+plus a bump map for grain and recessed seams. Its procedural textures are built
+once per scene and reused during playback and exports; appearance updates can
+replace the ball without resetting the loaded game.

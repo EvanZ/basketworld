@@ -6,6 +6,20 @@ import { playerSurnameForId } from '../utils/playerIdentity.js';
 export function jumbotronValues(state, playerNames = {}) {
   const names = teamDisplayNames(state, { nicknameOnly: true });
   const score = value => Number.isFinite(Number(value)) ? String(Math.max(0, Math.floor(Number(value)))) : '0';
+  // Match the scoreboard: the largest active lane counter for each role,
+  // assigned to the owning team when possession changes.
+  const laneLights = role => {
+    const counters = state?.[role === 'offense' ? 'offensive_lane_steps' : 'defensive_lane_steps'];
+    const steps = Math.max(0, ...(state?.[`${role}_ids`] || []).map(id => {
+      const value = Number(counters?.[id]);
+      return Number.isFinite(value) ? Math.trunc(value) : 0;
+    }));
+    const limit = Math.max(1, Math.trunc(Number(state?.three_second_max_steps)) || 3);
+    return Array.from({ length: 3 }, (_, index) => ({
+      lit: index < Math.min(steps, 3), violation: steps > limit && index === 2,
+    }));
+  };
+  const userOnOffense = state?.offense_label === 'user';
   const players = (team, ids) => {
     const recorded = state?.box_score?.[team]?.players;
     const rows = Array.isArray(recorded) ? recorded : (ids || []).map(player_id => ({ player_id }));
@@ -19,6 +33,8 @@ export function jumbotronValues(state, playerNames = {}) {
   };
   return { ...basketClockValues(state), blue: names.player, red: names.ai,
     blueScore: score(state?.user_score), redScore: score(state?.ai_score),
+    blueLane: laneLights(userOnOffense ? 'offense' : 'defense'),
+    redLane: laneLights(userOnOffense ? 'defense' : 'offense'),
     bluePlayers: players('player', state?.user_player_ids), redPlayers: players('ai', state?.ai_player_ids) };
 }
 
@@ -59,11 +75,18 @@ function paint(canvas, value) {
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.font = 'bold 30px sans-serif'; ctx.fillStyle = '#b6d8e9';
   ctx.fillText('B A S K E T W O R L D', 512, 36);
-  for (const [x, name, score, color] of [[220, value.blue, value.blueScore, '#007bff'], [804, value.red, value.redScore, '#dc3545']]) {
+  for (const [x, name, score, color, lights] of [[220, value.blue, value.blueScore, '#007bff', value.blueLane], [804, value.red, value.redScore, '#dc3545', value.redLane]]) {
     ctx.fillStyle = color; ctx.fillRect(x - 190, 84, 380, 9);
     ctx.fillStyle = '#ffffff'; ctx.font = 'bold 47px sans-serif';
     ctx.fillText(name.toUpperCase(), x, 132, 380);
-    digits(ctx, score, x, 185, 180, '#ffffff', 360);
+    digits(ctx, score, x - 30, 185, 180, '#ffffff', 292);
+    lights.forEach((light, index) => {
+      ctx.beginPath(); ctx.arc(x + 160, 218 + index * 56, 15, 0, Math.PI * 2);
+      ctx.fillStyle = light.lit ? '#ffffff' : '#152235';
+      ctx.strokeStyle = light.lit ? '#ffffff' : '#94a3b8'; ctx.lineWidth = 2;
+      ctx.shadowColor = '#ffffff'; ctx.shadowBlur = light.violation ? 18 : light.lit ? 10 : 0;
+      ctx.fill(); ctx.stroke(); ctx.shadowBlur = 0;
+    });
   }
   ctx.fillStyle = '#274052'; ctx.fillRect(510, 100, 4, 280);
   ctx.fillRect(28, 399, 968, 2);

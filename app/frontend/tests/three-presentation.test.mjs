@@ -184,12 +184,33 @@ test('missing legacy metadata degrades without inventing blocker or rebound poss
   for (const t of [0, .22, .52, .76, .94, 1]) assert.ok(sampleTransition(plan, t).ball.every(Number.isFinite));
 });
 
-test('check setup preserves a loose ball at the authoritative check location', () => {
+test('referee holds the check ball above its authoritative court location without assigning a player', () => {
   const prev = state(), next = {...prev, ball_holder:null, game_phase:'check_setup',check_position:[4,3],last_action_results:{pre_action_ball_holder:null}};
   const plan = buildTransition(next,prev);
   assert.equal(plan.holder,null);
-  const final=sampleTransition(plan,1), expected=axial(next.check_position);expected[1]=.17;
+  const final=sampleTransition(plan,1), expected=axial(next.check_position);expected[1]=1.18;
   assert.equal(final.attachment,null);assert.deepEqual(final.ball,expected);
+  assert.ok(final.referee);
+  assert.equal(next.ball_holder,null);
+});
+
+test('check handoff leaves the referee, reaches the recorded player and then resumes dribbling', () => {
+  const waiting = {...state(), game_phase:'awaiting_check', ball_holder:null, check_position:[4,3]};
+  const heldPlan=buildTransition(waiting,waiting), held=sampleTransition(heldPlan,1);
+  assert.deepEqual(held.ball,held.referee.ball);
+  const live={...waiting,game_phase:'live',ball_holder:2,last_action_results:{checks:[{completed:true,pickup_player:2}]}};
+  const plan=buildTransition(live,waiting);
+  const start=sampleTransition(plan,0), mid=sampleTransition(plan,.5), end=sampleTransition(plan,1);
+  assert.deepEqual(start.ball,held.ball); assert.equal(mid.attachment,null);
+  assert.equal(mid.phase,'check'); assert.ok(mid.referee);
+  assert.equal(end.attachment,2); assert.equal(end.referee,null);
+  const caught=sampleTransition(plan,.75);
+  assert.deepEqual(applyDribble(caught,plan,300).ball,caught.ball);
+  for(const boundary of [.2,.7,.85,.94]) {
+    const a=sampleTransition(plan,boundary-1e-7).ball,b=sampleTransition(plan,boundary+1e-7).ball;
+    assert.ok(Math.hypot(...a.map((v,i)=>v-b[i]))<1e-4);
+  }
+  assert.equal(sampleTransition(buildTransition({...waiting,game_phase:'awaiting_inbound'},null),1).referee,null);
 });
 
 test('rebound trajectory includes its recorded target and remains continuous at phase boundaries', () => {

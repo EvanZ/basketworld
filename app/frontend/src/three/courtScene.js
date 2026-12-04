@@ -5,7 +5,10 @@ import { bodyMeasurements, BODY_UNIT } from './physique.js';
 import { paintPolicyOverlay } from './policyOverlay.js';
 import { basketClockValues, paintBasketClock, backboardShotEstimate, paintBackboardEstimate } from './basketClock.js';
 import { createJumbotron, updateJumbotron } from './jumbotron.js';
+import { createBasketNet, updateBasketNet } from './basketNet.js';
 import { bodyGeometry, BODY_GEOMETRY_VERSION, WAIST_PROFILE } from './bodyGeometry.js';
+import { createHand, poseHand, orientHand } from './handRig.js';
+import { createBasketball, BASKETBALL_APPEARANCE_VERSION } from './basketball.js';
 
 const v3 = (p) => new THREE.Vector3(...p);
 const FLOOR_FG_STYLE = { fill: '#ffffff', stroke: '#000000', lineWidth: 5, font: 'bold 144px sans-serif' };
@@ -59,11 +62,7 @@ export class CourtScene {
     // not a screen-facing sprite. Keep lettering aligned with court markings.
     this.floorFg.rotation.set(-Math.PI / 2, Math.PI / 2, 0, 'YXZ');
     this.floorFg.visible = false; this.scene.add(this.floorFg);
-    this.ball = this.mesh('ball', this.mat('#e98a30'), this.scene, [0, 1, 0], [0.14, 0.14, 0.14]);
-    for (const rotation of [[0, 0, 0], [Math.PI / 2, 0, 0], [0, Math.PI / 2, 0]]) {
-      const seam = new THREE.Mesh(new THREE.TorusGeometry(1.005, 0.025, 4, 24), this.mat('#4d2e1b'));
-      seam.rotation.set(...rotation); this.ball.add(seam);
-    }
+    this.ball = createBasketball(); this.scene.add(this.ball);
     this.raycaster = new THREE.Raycaster(); this.pointer = new THREE.Vector2();
     canvas.addEventListener('pointerdown', this.down = (event) => { this.downPoint = [event.clientX, event.clientY]; });
     canvas.addEventListener('pointerup', this.up = (event) => {
@@ -144,7 +143,7 @@ export class CourtScene {
     this.playerNames = names;
     this.physiques = physiques;
     const state = plan.state;
-    const layoutKey = JSON.stringify(['backboard-flash-v2', state.court_width, state.court_height, state.basket_position, state.three_point_distance, state.three_point_short_distance]);
+    const layoutKey = JSON.stringify(['swish-net-v2', state.court_width, state.court_height, state.basket_position, state.three_point_distance, state.three_point_short_distance]);
     if (layoutKey !== this.layoutKey) { this.layoutKey = layoutKey; this.createCourt(state); }
     const teamA = new Set(state.playable_user_ids || state.user_player_ids || state.team_a_ids || state.offense_ids || []);
     const locations = plan.end.map((_, id) => {
@@ -244,8 +243,8 @@ export class CourtScene {
     this.createBasketFlash(hoop);
     this.createBasketClock(hoop);
     const rim = new THREE.Mesh(new THREE.TorusGeometry(.28, .028, 8, 32), this.mat('#e25f2b')); rim.rotation.x = Math.PI / 2; rim.position.set(hoop[0], 2.65, hoop[2]); this.court.add(rim);
-    for (let i = 0; i < 10; i++) { const a = i * Math.PI / 5; this.line([[hoop[0] + .27 * Math.cos(a), 2.65, hoop[2] + .27 * Math.sin(a)], [hoop[0] + .15 * Math.cos(a + .3), 2.23, hoop[2] + .15 * Math.sin(a + .3)]], this.court, '#ede9d6', .75); }
-    for (let h = 0; h < 4; h++) this.line(Array.from({ length: 33 }, (_, i) => { const a = i * Math.PI / 16, r = .27 - h * .03; return [hoop[0] + r * Math.cos(a), 2.64 - h * .11, hoop[2] + r * Math.sin(a)]; }), this.court, '#ede9d6', .8);
+    this.rim = rim;
+    this.basketNet = createBasketNet(hoop); this.court.add(this.basketNet.mesh);
     // +x is the halfcourt side. Keep the entire 2.7-wide display beyond
     // the playing surface, with clearance from every on-court shot path.
     this.jumbotron = createJumbotron([maxX + 1.65, 0, this.center[2]]);
@@ -328,12 +327,12 @@ export class CourtScene {
     }
     this.hoopClock.key=key;this.hoopClock.values=values;
   }
-  createPlayer(id, team, name, number, location = '', physique = {}) {
+  createPlayer(id, team, name, number, location = '', physique = {}, official = false) {
     const root = new THREE.Group(); root.userData.playerId = id; this.avatars.add(root);
     const body = new THREE.Group(); root.add(body);
     const dimensions = physique.body || bodyMeasurements(78, 220, 82).body;
     const d = dimensions;
-    const jersey = this.mat(colors[team]), skin = this.mat(skins[id % skins.length]), white = this.mat('#f7f0df');
+    const jersey = this.mat(official ? '#e9e9e5' : colors[team]), skin = this.mat(skins[id % skins.length]), white = this.mat('#f7f0df');
     const torso = this.mesh('body:torso', jersey, body, [0, d.hipHeight + d.torsoHeight / 2, 0], [d.shoulderWidth / 2, d.torsoHeight, d.torsoDepth / 2]);
     this.mesh('body:jerseyShoulders', jersey, body, [0, d.shoulderHeight + .03, 0], [d.shoulderWidth / 2, .06, d.torsoDepth / 2]);
     // The pelvis top and jersey bottom share the same height and ellipse.
@@ -343,18 +342,46 @@ export class CourtScene {
     this.rod(body, [0, d.shoulderHeight, 0], [0, d.shoulderHeight + d.neckHeight + .02, 0], .06, skin);
     const head = new THREE.Group(); head.position.set(0, d.height - d.headHeight / 2, 0); body.add(head);
     this.mesh('ball', skin, head, [0, 0, 0], [3.75 * BODY_UNIT, d.headHeight / 2, 4 * BODY_UNIT]);
-    this.mesh('ball', this.mat(hairColors[id % hairColors.length]), head, [0, d.headHeight * .34, -.01], [3.75 * BODY_UNIT, d.headHeight * .16, 4 * BODY_UNIT]);
-    for (const sign of [-1, 1]) this.mesh('ball', this.mat('#201b18'), head, [sign * .035, .015, .087], [.014, .014, .012]);
+    const hairColor = hairColors[id % hairColors.length], blond = hairColor === '#d9b45c';
+    this.mesh('body:hair', this.mat(hairColor), head, [0, 0, 0], [3.75 * BODY_UNIT, d.headHeight / 2, 4 * BODY_UNIT]);
+    for (const sign of [-1, 1]) {
+      if (blond) {
+        this.mesh('ball', this.mat('#3d8fe8'), head, [sign * .035, .015, .087], [.014, .014, .012]);
+        this.mesh('ball', this.mat('#201b18'), head, [sign * .035, .015, .099], [.005, .006, .003]);
+      } else {
+        this.mesh('ball', this.mat('#f1eee5'), head, [sign * .035, .015, .087], [.016, .011, .009]);
+        this.mesh('ball', this.mat('#56331d'), head, [sign * .035, .015, .0955], [.0075, .0085, .003]);
+        this.mesh('ball', this.mat('#120f0d'), head, [sign * .035, .015, .0985], [.0035, .0045, .0015]);
+      }
+    }
+    // Small facial features sit on the head surface and turn with the gaze.
+    this.mesh('ball', skin, head, [0, -.009, .096], [.013, .023, .019]);
+    const lipColor = new THREE.Color(skins[id % skins.length]).multiplyScalar(.42).getHex();
+    this.mesh('ball', this.mat(lipColor), head, [0, -.046, .088], [.026, .0045, .008]);
+    const earInner = this.mat(new THREE.Color(skins[id % skins.length]).multiplyScalar(.7).getHex());
+    for (const sign of [-1, 1]) {
+      this.mesh('ball', skin, head, [sign * .089, -.003, 0], [.016, .029, .015]);
+      this.mesh('ball', earInner, head, [sign * .101, -.003, .004], [.005, .017, .009]);
+    }
+    if (id % 2 === 1) {
+      const facialHair = this.mat(hairColors[id % hairColors.length]);
+      this.mesh('body:beard', facialHair, head, [0, 0, 0], [3.75 * BODY_UNIT, d.headHeight / 2, 4 * BODY_UNIT]);
+      this.mesh('ball', facialHair, head, [0, -.035, .091], [.025, .005, .008]);
+    }
     const arms = [], legs = [];
     for (const sign of [-1, 1]) {
       this.mesh('ball', skin, body, [sign * d.shoulderWidth / 2, d.shoulderHeight - .035, 0], [.078, .065, .078]);
-      arms.push({ shoulder: new THREE.Vector3(sign * d.shoulderWidth / 2, d.shoulderHeight, 0), upper: this.mesh('body:upperArm', skin, body), fore: this.mesh('body:forearm', skin, body), elbow: this.mesh('ball', skin, body, [0, 0, 0], [.052, .052, .052]), wrist: this.mesh('ball', skin, body, [0, 0, 0], [.036, .036, .036]), hand: this.mesh('ball', skin, body, [0, 0, 0], [.045, d.handLength / 2, .03]) });
+      arms.push({ shoulder: new THREE.Vector3(sign * d.shoulderWidth / 2, d.shoulderHeight, 0), upper: this.mesh('body:upperArm', skin, body), fore: this.mesh('body:forearm', skin, body), elbow: this.mesh('ball', skin, body, [0, 0, 0], [.052, .052, .052]), wrist: this.mesh('ball', skin, body, [0, 0, 0], [.036, .036, .036]), hand: createHand(this.mesh.bind(this), body, skin, d.handLength, arms.length) });
       legs.push({ hip: new THREE.Vector3(sign * d.shoulderWidth * .2, d.hipHeight, 0), upper: this.mesh('body:thigh', skin, body), lower: this.mesh('body:calf', skin, body), shorts: this.mesh('body:shorts', jersey, body), hem: this.mesh('rod', white, body), knee: this.mesh('ball', skin, body, [0, 0, 0], [.065, .065, .065]), sock: this.mesh('rod', white, body), shoe: this.mesh('body:shoe', white, body, [0, 0, 0], [.17, d.ankleHeight * 1.25, .31]) });
     }
     const jerseyCanvas = document.createElement('canvas'); jerseyCanvas.width = 2048; jerseyCanvas.height = 1024;
     const jerseyContext = jerseyCanvas.getContext('2d');
-    jerseyContext.fillStyle = colors[team]; jerseyContext.fillRect(0, 0, 2048, 1024);
-    for (const sign of [-1, 1]) {
+    jerseyContext.fillStyle = official ? '#e9e9e5' : colors[team]; jerseyContext.fillRect(0, 0, 2048, 1024);
+    if (official) {
+      jerseyContext.fillStyle = '#181b21';
+      for (let x = 0; x < 2048; x += 256) jerseyContext.fillRect(x, 0, 128, 1024);
+    }
+    for (const sign of official ? [] : [-1, 1]) {
       const back = sign < 0;
       const canvas = document.createElement('canvas'); canvas.width = canvas.height = 512;
       const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff9e9'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -390,6 +417,38 @@ export class CourtScene {
     shadow.rotation.x = -Math.PI / 2; shadow.position.set(.12, .049, -.05); root.add(shadow);
     return { root, body, head, label, ring, arms, legs, shadow, dimensions };
   }
+  updateReferee(frame) {
+    if (!frame.referee) { if (this.referee) this.referee.root.visible = false; return; }
+    if (!this.referee) {
+      const p = this.createPlayer(4, 0, '', '', '', { body: bodyMeasurements(74, 185, 78).body }, true);
+      this.scene.add(p.root); delete p.root.userData.playerId;
+      p.label.visible = p.ring.visible = false;
+      const black = this.mat('#181b21'), d = p.dimensions;
+      // Reuse the avatar anatomy, with trousers and short sleeves for the official.
+      for (const child of p.body.children) {
+        if (child.geometry === this.geometry.get(`body:pelvis:${BODY_GEOMETRY_VERSION}`)
+          || child.geometry === this.geometry.get(`body:waistband:${BODY_GEOMETRY_VERSION}`)) child.material = black;
+      }
+      for (const leg of p.legs) {
+        const knee = new THREE.Vector3(leg.hip.x, d.ankleHeight + d.lowerLeg, .025);
+        const foot = new THREE.Vector3(leg.hip.x, d.ankleHeight, 0);
+        leg.upper.material = leg.lower.material = leg.knee.material = leg.shoe.material = black;
+        this.segment(leg.upper, leg.hip, knee, .09); this.segment(leg.lower, knee, foot, .085);
+        leg.knee.position.copy(knee); leg.knee.scale.setScalar(.08);
+        leg.shorts.visible = leg.hem.visible = leg.sock.visible = false;
+        leg.shoe.position.copy(foot).add(new THREE.Vector3(0, -d.ankleHeight / 2, .07));
+      }
+      for (const arm of p.arms) arm.upper.material = this.mat('#e9e9e5');
+      this.referee = p;
+    }
+    const p = this.referee, pose = frame.referee;
+    p.root.visible = true; p.root.position.set(...pose.position); p.body.rotation.y = pose.facing;
+    p.root.updateMatrixWorld(true);
+    const ball = p.body.worldToLocal(v3(pose.ball));
+    for (let hand = 0; hand < 2; hand++) this.handTo(p, hand,
+      ball.clone().add(new THREE.Vector3(hand ? .13 : -.13, 0, 0)),
+      { style: frame.phase === 'check' && frame.progress > .2 ? 'open' : 'grip', palmTarget: ball });
+  }
   solveLimb(start, target, upper, lower, bend) {
     const direction = target.clone().sub(start);
     const length = Math.min(upper + lower - .00001, Math.max(Math.abs(upper - lower) + .00001, direction.length()));
@@ -405,23 +464,37 @@ export class CourtScene {
     const joint = start.clone().addScaledVector(direction, along).addScaledVector(bend, Math.sqrt(Math.max(0, upper * upper - along * along)));
     return { joint, end };
   }
-  handTo(player, index, target) {
+  handTo(player, index, target, { style = 'relaxed', openness = 0, palmTarget = null } = {}) {
     const arm = player.arms[index], d = player.dimensions;
     const { joint: elbow, end: hand } = this.solveLimb(arm.shoulder, target, d.upperArm, d.forearm + d.handLength / 2, new THREE.Vector3(index === 0 ? -.4 : .4, -1, -.2));
     const direction = hand.clone().sub(elbow).normalize();
     const wrist = elbow.clone().addScaledVector(direction, d.forearm);
     this.segment(arm.upper, arm.shoulder, elbow, .075); this.segment(arm.fore, elbow, wrist, .061);
     arm.elbow.position.copy(elbow); arm.wrist.position.copy(wrist); arm.hand.position.copy(hand);
-    arm.hand.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+    const palmDirection = palmTarget ? palmTarget.clone().sub(hand)
+      : new THREE.Vector3(style === 'open' || openness > .5 ? 0 : index === 0 ? 1 : -1, 0, 1);
+    orientHand(arm.hand, direction, palmDirection);
+    poseHand(arm.hand, style, openness);
   }
   draw(progress, { grid = true, names = true, jumbotron = true, activePlayerId = null, origin = null, timeMs = 0 } = {}) {
     if (!this.plan || this.disposed) return;
+    if (this.ball.userData.appearanceVersion !== BASKETBALL_APPEARANCE_VERSION) {
+      const old = this.ball, retired = new THREE.Group(); retired.add(old);
+      this.ball = createBasketball(); this.ball.position.copy(old.position); this.ball.rotation.copy(old.rotation);
+      this.scene.add(this.ball); this.clearGroup(retired);
+    }
     this.updateBasketClock();
     this.updateBackboardEstimate();
     this.showJumbotron = jumbotron;
     if (this.jumbotron) updateJumbotron(this.jumbotron, this.plan.state, this.playerNames);
     const frame = applyGuarding(applyDribble(blendInterruptedFrame(sampleTransition(this.plan, progress, this.physiques), origin, origin ? sampleTransition(this.plan, 0, this.physiques) : null), this.plan, timeMs, this.physiques), this.plan, timeMs);
+    this.updateReferee(frame);
     this.updateBasketFlash(frame.basketFlash);
+    if (this.basketNet) {
+      const shake = updateBasketNet(this.basketNet, this.plan.shot, frame.progress);
+      this.rim.rotation.z = shake * .045;
+      this.rim.position.y = 2.65 + shake * .012;
+    }
     frame.physiques = this.physiques; frame.policyLabels = this.policyLabels; frame.basketClock = this.hoopClock?.values; this.frame = frame;
     frame.jumbotron = this.jumbotron?.values;
     frame.backboardPps = this.backboardEstimate?.value;
@@ -475,7 +548,7 @@ export class CourtScene {
         const spread = new THREE.Vector3(sign * (d.shoulderWidth / 2 + d.palmReach * .94), d.shoulderHeight - d.palmReach * .08, .12);
         const raised = new THREE.Vector3(sign * (d.shoulderWidth / 2 + d.palmReach * .18), d.shoulderHeight + d.palmReach * .96, .12);
         handTargets[side] = resting.lerp(spread, pose.guard || 0).lerp(raised, pose.contest || 0);
-        this.handTo(p, side, handTargets[side]);
+        this.handTo(p, side, handTargets[side], { openness: Math.max(pose.guard || 0, pose.contest || 0) });
       }
       p.root.updateMatrixWorld(true);
       const localBall = p.body.worldToLocal(v3(frame.ball));
@@ -490,21 +563,24 @@ export class CourtScene {
           if (['pass', 'catch'].includes(pose.gesture)) target = new THREE.Vector3((hand ? 1 : -1) * d.shoulderWidth * .25, d.chestHeight, d.forwardReach);
           else target = new THREE.Vector3((hand ? 1 : -1) * d.shoulderWidth * .3, d.raisedHeight, .12);
           const nearBall = localBall.distanceTo(p.arms[hand].shoulder) < d.palmReach + .14;
-          if (nearBall && (pose.gesture !== 'jump' || progress < .25)) target.copy(localBall).add(new THREE.Vector3(hand ? .07 : -.07, 0, 0));
-          this.handTo(p, hand, target);
+          const touchingBall = nearBall && (pose.gesture !== 'jump' || progress < .25);
+          if (touchingBall) target.copy(localBall).add(new THREE.Vector3(hand ? .13 : -.13, 0, 0));
+          this.handTo(p, hand, target, { style: touchingBall && pose.gesture !== 'block' ? 'grip' : 'open', palmTarget: localBall });
         }
       } else if (frame.attachment === i) {
         // The hand follows the top of the bounce and releases the ball below
         // waist height, rather than reaching all the way down to the floor.
-        if (frame.dribbler === i) localBall.y = Math.max(d.shoulderHeight - d.palmReach * .9, localBall.y + .08);
-        this.handTo(p, frame.dribbleHand ?? 0, localBall);
+        const target = localBall.clone(), hand = frame.dribbleHand ?? 0;
+        if (frame.dribbler === i) target.y = Math.max(d.shoulderHeight - d.palmReach * .9, localBall.y + .12);
+        else target.x += hand ? .13 : -.13;
+        this.handTo(p, hand, target, { style: frame.dribbler === i ? 'open' : 'grip', palmTarget: localBall });
       } else if (pose.swipe > 0) {
         const hand = localBall.x < 0 ? 0 : 1;
         // Reach with the near hand, keeping the other arm spread. IK limits
         // the reach to this player's actual arm length, including long arms.
         const target = localBall.clone();
         target.y = Math.max(d.shoulderHeight - d.palmReach * .65, target.y);
-        this.handTo(p, hand, handTargets[hand].clone().lerp(target, pose.swipe));
+        this.handTo(p, hand, handTargets[hand].clone().lerp(target, pose.swipe), { style: 'open', palmTarget: localBall });
       }
     }
     this.ball.position.set(...frame.ball); this.ball.rotation.set(progress * 8, progress * 5, 0);
@@ -574,7 +650,7 @@ export class CourtScene {
       if (node.isInstancedMesh) node.dispose();
       if (node.geometry && ![...this.geometry.values()].includes(node.geometry)) node.geometry.dispose();
       for (const mat of Array.isArray(node.material) ? node.material : [node.material]) {
-        if (mat && ![...this.materials.values()].includes(mat)) { mat.map?.dispose(); mat.dispose(); }
+        if (mat && ![...this.materials.values()].includes(mat)) { mat.map?.dispose(); mat.bumpMap?.dispose(); mat.dispose(); }
       }
     }); group.clear();
   }
