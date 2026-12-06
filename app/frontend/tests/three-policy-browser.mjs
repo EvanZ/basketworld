@@ -24,7 +24,7 @@ try {
   await toggle.click();
   const labels=await page.evaluate(()=>window.threeTest.state().snapshot.policyLabels);
   const text=labels.flatMap(l=>l.rows.map(r=>r.text));
-  assert.ok(text.includes('Shoot 0.123'));assert.equal(labels.find(l=>l.floor).title,'44%');
+  assert.equal(labels.find(l=>l.shoot).title,'Shoot 12.3%');assert.equal(labels.find(l=>l.floor).title,'44%');
   assert.ok(!labels.some(l=>l.key==='direction-0-0'),'Illegal move/pass must be hidden');
   assert.equal(new Set(labels.map(l=>l.playerId)).size,8);
   const overlay=page.locator('.three-policy-canvas');
@@ -52,7 +52,7 @@ try {
   await page.mouse.move(box.x+box.width*.8,box.y+box.height*.65,{steps:8});await page.mouse.up();
   assert.notEqual(await overlay.evaluate(c=>c.toDataURL()),beforeOrbit,'Policy labels must follow camera changes while paused');
   await page.evaluate(()=>window.threeTest.diagnostics({...window.policyInputs,replay:true}));
-  assert.ok((await page.evaluate(()=>window.threeTest.state().snapshot.policyLabels)).some(l=>l.rows.some(r=>r.text==='Shoot 0.789')),'Replay must use recorded policy values');
+  assert.ok((await page.evaluate(()=>window.threeTest.state().snapshot.policyLabels)).some(l=>l.shoot&&l.title==='Shoot 78.9%'),'Replay must use recorded policy values');
   const png=await page.evaluate(()=>window.threeTest.capture(.5,500,960));
   await writeFile('/tmp/bw-three-policies-export.png',Buffer.from(png.split(',')[1],'base64'));
   const first=await page.evaluate(()=>window.threeTest.state().snapshot);

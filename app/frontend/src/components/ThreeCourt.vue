@@ -1,30 +1,35 @@
 <script>
+import { CourtScene } from '../three/courtScene.js';
 // Register one module-level HMR handler. Registering it inside setup leaves
 // callbacks tied to old component instances after Vue replaces the component.
 const rendererSubscribers = new Set();
+let CurrentCourtScene = CourtScene;
 if (import.meta.hot) {
   import.meta.hot.accept('../three/courtScene.js', module => {
-    if (module) for (const update of rendererSubscribers) update(module.CourtScene);
+    if (!module) return;
+    // Future mounts must use the same renderer as the patched live instances.
+    CurrentCourtScene = module.CourtScene;
+    for (const update of rendererSubscribers) update(CurrentCourtScene);
   });
 }
 </script>
 
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue';
-import { CourtScene } from '@/three/courtScene';
 import { buildTransition, canDribble, transitionDurationMs } from '@/three/presentation';
 import PhysicalAppearancePanel from './PhysicalAppearancePanel.vue';
 import { DEFAULT_PHYSIQUE, migratePhysiqueSettings, validatePhysique, physiqueRosterKey, samplePhysiques } from '@/three/physique';
 
 const props = defineProps({
   history: { type: Array, required: true }, active: Boolean, paused: Boolean,
+  situationEditing: Boolean, situationSelected: { type: Number, default: null },
   duration: { type: Number, default: 900 }, captureMode: Boolean,
   captureProgress: { type: Number, default: 1 }, activePlayerId: Number,
   captureTimeMs: { type: Number, default: null },
   names: { type: Object, default: () => ({}) }, numbers: { type: Object, default: () => ({}) },
   policyLabels: { type: Array, default: () => ([]) },
 });
-const emit = defineEmits(['select', 'error']);
+const emit = defineEmits(['select', 'place', 'error']);
 const canvas = ref(null), policyCanvas = ref(null), showGrid = ref(true), showNames = ref(true);
 const cameraTool = ref('orbit');
 const showJumbotron = ref(true);
@@ -80,6 +85,7 @@ let visualTimeMs = 0;
 function updateRenderer(Renderer) {
   if (!scene || !plans.length) return;
   Object.setPrototypeOf(scene, Renderer.prototype);
+  scene.bindPointerHandlers({ onSelect: id => emit('select', id), onPlace: value => emit('place', value) });
   // A renderer edit can change clothing without changing roster inputs.
   delete scene.rosterKey;
   if (scene.floorFg) delete scene.floorFg.userData.paintKey;
@@ -94,8 +100,11 @@ function draw() {
     scene.controls.enabled = !props.captureMode;
     scene.setCameraTool(cameraTool.value);
     scene.policyLabels = props.policyLabels;
+    scene.situationEditing = props.situationEditing;
+    scene.situationSelected = props.situationSelected;
+    if (scene.situationMarker) scene.situationMarker.visible = props.situationEditing && scene.situationMarker.visible;
     const timeMs = props.captureMode ? props.captureTimeMs ?? plans.slice(0, -1).reduce((sum, plan) => sum + transitionDurationMs(plan.state, props.duration), 0) + props.captureProgress * transitionDurationMs(plans.at(-1)?.state, props.duration) : visualTimeMs;
-    scene.draw(props.captureMode ? props.captureProgress : progress, { grid: showGrid.value, names: showNames.value, jumbotron: showJumbotron.value, activePlayerId: props.activePlayerId, origin: props.captureMode ? null : interruptedFrame, timeMs });
+    scene.draw(props.captureMode ? props.captureProgress : progress, { grid: showGrid.value, names: showNames.value, jumbotron: showJumbotron.value, activePlayerId: props.situationEditing ? props.situationSelected : props.activePlayerId, origin: props.captureMode ? null : interruptedFrame, timeMs });
   }
   catch (error) { cancel(); emit('error', error); }
 }
@@ -151,12 +160,12 @@ watch(() => props.active, (active) => {
   if (active) { sync(false); progress = 1; scene.resize(); draw(); }
   else cancel();
 }, { flush: 'post' });
-watch([showGrid, showNames, showJumbotron, () => props.activePlayerId], draw);
+watch([showGrid, showNames, showJumbotron, () => props.activePlayerId, () => props.situationEditing, () => props.situationSelected], draw);
 watch(cameraTool, draw);
 watch(() => props.policyLabels, draw, { flush: 'post' });
 onMounted(() => {
   try {
-    scene = new CourtScene(canvas.value, { policyCanvas: policyCanvas.value, onSelect: (id) => emit('select', id), onError: (error) => { cancel(); emit('error', error); } });
+    scene = new CurrentCourtScene(canvas.value, { policyCanvas: policyCanvas.value, onSelect: (id) => emit('select', id), onPlace: (value) => emit('place', value), onError: (error) => { cancel(); emit('error', error); } });
     mounted = true; sync(false);
   } catch (error) { scene?.dispose(); emit('error', error); }
 });
@@ -180,7 +189,7 @@ defineExpose({
 <template>
   <div class="three-court">
     <div class="three-court-viewport">
-      <canvas ref="canvas" class="three-court-canvas" :class="{ 'pan-active': cameraTool === 'pan' }" :aria-label="`3D basketball court. Drag to ${cameraTool}, scroll to zoom. Use Orbit mode to click a player and toggle their policy.`" />
+      <canvas ref="canvas" class="three-court-canvas" :class="{ 'pan-active': cameraTool === 'pan' }" :aria-label="`3D basketball court. Drag to ${cameraTool}, scroll to zoom. ${situationEditing ? 'Click a player, then an empty hex to place them in either camera mode.' : 'Use Orbit mode to click a player and toggle their policy.'}`" />
       <canvas ref="policyCanvas" class="three-policy-canvas" :aria-label="policyLabels.length ? policyLabels.map(label => `${label.title}: ${label.rows.map(row => row.text).join(', ')}`).join('; ') : 'Policy labels hidden or unavailable'" />
     </div>
     <div class="three-court-controls" data-capture-hide>

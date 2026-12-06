@@ -22,12 +22,10 @@ import basketworldLogo from '@/assets/basketworld-logo.jpg';
 const ThreeCourt = defineAsyncComponent(() => import('./ThreeCourt.vue'));
 const threeCourtRef = ref(null);
 const boardRootRef = ref(null);
-const courtView = ref('2d');
-const threeLoaded = ref(false);
 const threeError = ref('');
-watch(courtView, (view) => { if (view === '3d') threeLoaded.value = true; });
 const props = defineProps({
   allow3d: { type: Boolean, default: false },
+  situationEditing: Boolean, situationSelected: { type: Number, default: null },
   animationPaused: { type: Boolean, default: false },
   animationDuration: { type: Number, default: 900 },
   captureProgress: { type: Number, default: 1 },
@@ -236,7 +234,13 @@ const props = defineProps({
   },
 });
 
+const courtView = ref(props.allow3d ? '3d' : '2d');
+const threeLoaded = ref(props.allow3d);
+watch(courtView, (view) => { if (view === '3d') threeLoaded.value = true; });
+watch(() => props.situationEditing, editing => { if (editing) { courtView.value = '3d'; threeLoaded.value = true; } });
+
 const emit = defineEmits([
+  'situation-select', 'situation-place',
   'update:activePlayerId',
   'update-player-position',
   'adjust-shot-clock',
@@ -777,6 +781,7 @@ function togglePolicyVisibility(playerId) {
 }
 
 function onThreePlayerSelect(playerId) {
+  if (props.situationEditing) { emit('situation-select', playerId); return; }
   togglePolicyVisibility(playerId);
   emit('update:activePlayerId', playerId);
 }
@@ -2778,7 +2783,8 @@ const ballHandlerMakeProb = ref(null);
 const ballHandlerBaseProb = ref(null);
 const threePolicyLabels = computed(() => buildPolicyLabels({
   state: currentGameState.value, probabilities: policyProbsForDisplay.value,
-  visibleIds: [...policyVisibility.value], makeProbability: ballHandlerMakeProb.value,
+  visibleIds: props.situationEditing && props.situationSelected !== null
+    ? [...new Set([...policyVisibility.value, props.situationSelected])] : [...policyVisibility.value], makeProbability: ballHandlerMakeProb.value,
   showShotValues: showValueAnnotations.value, names: props.playerDisplayNames, numbers: props.playerJerseyNumbers,
 }));
 const DEFENDER_PRESSURE_SHAKE_EPS = 0.001;
@@ -4651,7 +4657,7 @@ watch(
 
 async function downloadBoardAsImage() {
   try {
-    const png = await renderStateToPng();
+    const png = await renderStateToPng({ viewportOnly: threeActive.value });
     const link = document.createElement("a");
     link.download = "basketworld-board-" + new Date().toISOString().replace(/[:.]/g, "-") + ".png";
     link.href = png;
@@ -4669,7 +4675,9 @@ async function captureCurrentBoard(capture, options) {
   const captureThree = threeActive.value;
   if (captureThree) {
     if (!threeCourtRef.value) throw new Error('3D court is still loading');
-    const width = boardRootRef.value.getBoundingClientRect().width;
+    const captureRoot = options.viewportOnly
+      ? boardRootRef.value.querySelector('.three-court-viewport') : boardRootRef.value;
+    const width = captureRoot.getBoundingClientRect().width;
     restoreResolution = threeCourtRef.value.prepareCapture({
       pixelRatio: options.width ? Number(options.width) / width : (options.scale || 2),
     });
@@ -4727,7 +4735,7 @@ onBeforeUnmount(() => {
   >
     <div class="board-toolbar">
       <label v-if="allow3d" class="court-view-picker">Court
-        <select v-model="courtView" :disabled="disableTransitions" aria-label="Court view">
+        <select v-model="courtView" :disabled="disableTransitions || situationEditing" aria-label="Court view">
           <option value="2d">2D</option><option value="3d">3D</option>
         </select>
       </label>
@@ -4866,6 +4874,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <slot name="situation" />
     <p v-if="threeError && courtView === '3d'" class="three-court-notice" role="status">{{ threeError }} Showing 2D. Select 2D to export or reload to retry graphics.</p>
     <p v-else-if="courtView === '3d' && !threeActive" class="three-court-notice">This analysis or placement tool uses the 2D court. Your 3D view returns when you leave it.</p>
     <ThreeCourt v-if="allow3d && threeLoaded && !threeError" v-show="threeActive"
@@ -4873,6 +4882,8 @@ onBeforeUnmount(() => {
       :duration="animationDuration" :capture-mode="disableTransitions" :capture-progress="captureProgress" :capture-time-ms="captureTimeMs"
       :names="playerDisplayNames" :numbers="playerJerseyNumbers" :active-player-id="activePlayerId"
       :policy-labels="threePolicyLabels"
+      :situation-editing="situationEditing" :situation-selected="situationSelected"
+      @place="emit('situation-place', $event)"
       @select="onThreePlayerSelect" @error="handleThreeError" />
     <svg v-show="!threeActive" class="board-svg" :viewBox="viewBox" preserveAspectRatio="xMidYMid meet" ref="svgRef">
       <defs>

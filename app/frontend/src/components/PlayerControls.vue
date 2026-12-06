@@ -242,6 +242,19 @@ function formatPlayerIdentity(playerId) {
   return `Player #${jersey || id}`;
 }
 
+function playerTeamName(playerId) {
+  const state = props.gameState || {};
+  const belongsTo = key => (state[key] || []).some(value => Number(value) === Number(playerId));
+  return belongsTo('team_a_ids') ? teamNames.value.team_a
+    : belongsTo('team_b_ids') ? teamNames.value.team_b
+    : belongsTo('user_player_ids') ? teamNames.value.player
+    : belongsTo('ai_player_ids') ? teamNames.value.ai : '';
+}
+
+function observationPlayerLabel(playerId) {
+  return [formatPlayerIdentity(playerId), playerTeamName(playerId)].filter(Boolean).join(' · ');
+}
+
 function groupSkillRowsByTeam(rows) {
   const userIds = new Set((props.gameState?.user_player_ids || []).map(Number));
   const aiIds = new Set((props.gameState?.ai_player_ids || []).map(Number));
@@ -8640,7 +8653,24 @@ const tokenAttention = computed(() => {
   }
   return obsTokens.value?.attention || null;
 });
-const tokenAttentionLabels = computed(() => tokenAttention.value?.labels || []);
+const tokenAttentionLabels = computed(() => {
+  const state = props.gameState || {};
+  return (tokenAttention.value?.labels || []).map(label => {
+    if (label === 'CLS_OFF' || label === 'CLS_DEF') {
+      const offense = label === 'CLS_OFF';
+      const ids = state[offense ? 'offense_ids' : 'defense_ids'] || [];
+      const team = playerTeamName(ids[0]) || (offense ? 'Offense' : 'Defense');
+      return `Team summary\n${team}`;
+    }
+    // O/D describe the current role; the suffix is the stable player ID, not
+    // an index into that role's lineup. Keep identities through possession changes.
+    const match = /^([ODP])(\d+)$/.exec(String(label));
+    if (!match) return label; // Other tokens have no known player/team mapping.
+    const id = Number(match[2]);
+    const team = playerTeamName(id);
+    return [formatPlayerIdentity(id), team].filter(Boolean).join('\n');
+  });
+});
 const tokenAttentionAvgWeights = computed(() => tokenAttention.value?.weights_avg || []);
 const tokenAttentionHeadWeights = computed(() => tokenAttention.value?.weights_heads || []);
 const tokenAttentionHeads = computed(() => tokenAttention.value?.heads ?? null);
@@ -8739,8 +8769,9 @@ function downloadAttentionPng() {
   ctx.font = font;
   let maxLabelWidth = 0;
   labels.forEach((label) => {
-    const width = ctx.measureText(String(label)).width;
-    if (width > maxLabelWidth) maxLabelWidth = width;
+    String(label).split('\n').forEach(line => {
+      maxLabelWidth = Math.max(maxLabelWidth, ctx.measureText(line).width);
+    });
   });
   const cellSize = Math.max(36, Math.ceil(maxLabelWidth) + 12);
   const headerSize = Math.max(cellSize + padding, Math.ceil(maxLabelWidth) + padding * 2);
@@ -8758,19 +8789,23 @@ function downloadAttentionPng() {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = font;
+  const drawLabel = (label, x, y) => {
+    const lines = String(label).split('\n');
+    lines.forEach((line, index) => ctx.fillText(line, x, y + (index - (lines.length - 1) / 2) * (fontSize + 4)));
+  };
 
   for (let c = 0; c < n; c += 1) {
     const label = labels[c] ?? `T${c}`;
     const x = headerSize + c * cellSize + cellSize / 2;
     const y = headerSize / 2;
-    ctx.fillText(String(label), x, y);
+    drawLabel(label, x, y);
   }
 
   for (let r = 0; r < n; r += 1) {
     const label = labels[r] ?? `T${r}`;
     const x = headerSize / 2;
     const y = headerSize + r * cellSize + cellSize / 2;
-    ctx.fillText(String(label), x, y);
+    drawLabel(label, x, y);
   }
 
   for (let r = 0; r < n; r += 1) {
@@ -8798,11 +8833,7 @@ function downloadAttentionPng() {
 const tokenRows = computed(() => {
   if (!props.gameState) return [];
   return tokenPlayers.value.map((row, idx) => {
-    const teamLabel = offenseIds.value.includes(idx)
-      ? 'Offense'
-      : defenseIds.value.includes(idx)
-        ? 'Defense'
-        : 'Unknown';
+    const teamLabel = playerTeamName(idx) || 'Unknown';
     return {
       playerId: idx,
       teamLabel,
@@ -8856,17 +8887,17 @@ const teammateDistanceLabels = computed(() => {
   const meta = obsMeta.value;
   if (!meta || meta.teammatePairCount === 0) return [];
   const labels = [];
-  const appendTeam = (teamIds, label) => {
+  const appendTeam = (teamIds) => {
     if (!teamIds || teamIds.length <= 1) return;
     for (let i = 0; i < teamIds.length - 1; i += 1) {
       const baseId = teamIds[i];
       for (let j = i + 1; j < teamIds.length; j += 1) {
-        labels.push(`${label} P${baseId} → P${teamIds[j]}`);
+        labels.push(`${observationPlayerLabel(baseId)} → ${observationPlayerLabel(teamIds[j])}`);
       }
     }
   };
-  appendTeam(props.gameState.offense_ids, 'Offense');
-  appendTeam(props.gameState.defense_ids, 'Defense');
+  appendTeam(props.gameState.offense_ids);
+  appendTeam(props.gameState.defense_ids);
   return labels;
 });
 
@@ -8874,18 +8905,18 @@ const teammateAngleLabels = computed(() => {
   const meta = obsMeta.value;
   if (!meta || meta.teammateAngleSize === 0) return [];
   const labels = [];
-  const appendTeam = (teamIds, label) => {
+  const appendTeam = (teamIds) => {
     if (!teamIds || teamIds.length <= 1) return;
     for (let i = 0; i < teamIds.length; i += 1) {
       const baseId = teamIds[i];
       for (let j = 0; j < teamIds.length; j += 1) {
         if (j === i) continue;
-        labels.push(`${label} P${baseId} → P${teamIds[j]}`);
+        labels.push(`${observationPlayerLabel(baseId)} → ${observationPlayerLabel(teamIds[j])}`);
       }
     }
   };
-  appendTeam(props.gameState.offense_ids, 'Offense');
-  appendTeam(props.gameState.defense_ids, 'Defense');
+  appendTeam(props.gameState.offense_ids);
+  appendTeam(props.gameState.defense_ids);
   return labels;
 });
 
@@ -8947,7 +8978,7 @@ function offenseSkillDeltaLabel(idx) {
   const skillNames = ['layup', '3pt', 'dunk'];
   const playerIdx = Math.floor(idx / 3);
   const skillIdx = idx % 3;
-  return `O${formatOffenseId(playerIdx)} ${skillNames[skillIdx] || 'skill'} delta`;
+  return `${observationPlayerLabel(formatOffenseId(playerIdx))} ${skillNames[skillIdx] || 'skill'} delta`;
 }
 </script>
 
@@ -13491,7 +13522,7 @@ function offenseSkillDeltaLabel(idx) {
                   :key="`obs-token-${row.playerId}`"
                   :class="{ 'token-ball-holder': row.playerId === props.gameState.ball_holder }"
                 >
-                  <td>Player {{ row.playerId }}</td>
+                  <td>{{ formatPlayerIdentity(row.playerId) }}</td>
                   <td>{{ row.teamLabel }}</td>
                   <td
                     v-for="(label, fIdx) in tokenFeatureLabels"
@@ -13539,7 +13570,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Player Positions -->
               <tr v-for="(pos, idx) in playerPositionRows" :key="`pos-${idx}`" class="group-player-pos">
                 <td v-if="idx === 0" :rowspan="playerPositionRows.length" class="group-label">Player Positions (absolute)</td>
-                <td>Player {{ Math.floor(idx / 2) }} - {{ idx % 2 === 0 ? 'Q' : 'R' }}</td>
+                <td>{{ observationPlayerLabel(Math.floor(idx / 2)) }} - {{ idx % 2 === 0 ? 'Q' : 'R' }}</td>
                 <td class="value-mono">{{ pos.toFixed(4) }}</td>
                 <td class="notes">{{ idx % 2 === 0 ? 'Column' : 'Row' }}</td>
               </tr>
@@ -13547,7 +13578,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Ball Holder One-Hot -->
               <tr v-for="(val, idx) in ballHolderOHE" :key="`bh-${idx}`" class="group-ball-holder">
                 <td v-if="idx === 0" :rowspan="ballHolderOHE.length" class="group-label">Ball Holder (one-hot)</td>
-                <td>Player {{ idx }}</td>
+                <td>{{ observationPlayerLabel(idx) }}</td>
                 <td class="value-mono">{{ val }}</td>
                 <td v-if="val === 1" class="notes highlight">🏀 Ball holder</td>
                 <td v-else class="notes"></td>
@@ -13572,7 +13603,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Team Encoding -->
               <tr v-for="(team, idx) in teamEncodingRows" :key="`team-${idx}`" class="group-team-encoding">
                 <td v-if="idx === 0" :rowspan="teamEncodingRows.length" class="group-label">Team Encoding</td>
-                <td>Player {{ idx }}</td>
+                <td>{{ observationPlayerLabel(idx) }}</td>
                 <td class="value-mono">{{ team > 0 ? '+1' : '-1' }}</td>
                 <td class="notes">{{ team > 0 ? '🏀 Offense' : '🛡️ Defense' }}</td>
               </tr>
@@ -13596,7 +13627,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- All-Pairs Distances -->
               <tr v-for="(dist, idx) in allPairsDistances" :key="`dist-${idx}`" class="group-distances">
                 <td v-if="idx === 0" :rowspan="allPairsDistances.length" class="group-label">All-Pairs Distances</td>
-                <td>O{{ formatOffenseId(Math.floor(idx / numDefenders)) }} → D{{ formatDefenseId(idx % numDefenders) }}</td>
+                <td>{{ observationPlayerLabel(formatOffenseId(Math.floor(idx / numDefenders))) }} → {{ observationPlayerLabel(formatDefenseId(idx % numDefenders)) }}</td>
                 <td class="value-mono">{{ dist.toFixed(4) }}</td>
                 <td class="notes">Hex distance</td>
               </tr>
@@ -13604,7 +13635,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- All-Pairs Angles -->
               <tr v-for="(angle, idx) in allPairsAngles" :key="`angle-${idx}`" class="group-angles">
                 <td v-if="idx === 0" :rowspan="allPairsAngles.length" class="group-label">All-Pairs Angles (signed)</td>
-                <td>O{{ formatOffenseId(Math.floor(idx / numDefenders)) }} → D{{ formatDefenseId(idx % numDefenders) }}</td>
+                <td>{{ observationPlayerLabel(formatOffenseId(Math.floor(idx / numDefenders))) }} → {{ observationPlayerLabel(formatDefenseId(idx % numDefenders)) }}</td>
                 <td class="value-mono">{{ formatAngleValue(angle) }}</td>
                 <td class="notes">{{ getAngleDescription(angle) }}</td>
               </tr>
@@ -13648,7 +13679,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Lane Steps -->
               <tr v-for="(steps, idx) in laneSteps" :key="`lane-${idx}`" class="group-lane-steps">
                 <td v-if="idx === 0" :rowspan="laneSteps.length" class="group-label">Lane Steps</td>
-                <td>Player {{ idx }}</td>
+                <td>{{ observationPlayerLabel(idx) }}</td>
                 <td class="value-mono">{{ steps }}</td>
                 <td class="notes">Time in lane</td>
               </tr>
@@ -13656,7 +13687,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Expected Points -->
               <tr v-for="(ep, idx) in expectedPoints" :key="`ep-${idx}`" class="group-ep">
                 <td v-if="idx === 0" :rowspan="expectedPoints.length" class="group-label">Expected Points (EP)</td>
-                <td>O{{ formatOffenseId(idx) }}</td>
+                <td>{{ observationPlayerLabel(formatOffenseId(idx)) }}</td>
                 <td class="value-mono">{{ ep.toFixed(4) }}</td>
                 <td class="notes">Shot quality estimate</td>
               </tr>
@@ -13664,7 +13695,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Turnover Probabilities -->
               <tr v-for="(prob, idx) in turnoverProbs" :key="`turnover-${idx}`" class="group-turnover">
                 <td v-if="idx === 0" :rowspan="turnoverProbs.length" class="group-label">Turnover Probs</td>
-                <td>O{{ formatOffenseId(idx) }}</td>
+                <td>{{ observationPlayerLabel(formatOffenseId(idx)) }}</td>
                 <td class="value-mono">{{ prob.toFixed(4) }}</td>
                 <td v-if="prob > 0" class="notes highlight">🚨 Risk</td>
                 <td v-else class="notes">No risk</td>
@@ -13673,7 +13704,7 @@ function offenseSkillDeltaLabel(idx) {
               <!-- Steal Risks -->
               <tr v-for="(risk, idx) in stealRisks" :key="`steal-${idx}`" class="group-steal">
                 <td v-if="idx === 0" :rowspan="stealRisks.length" class="group-label">Steal Risks</td>
-                <td>O{{ formatOffenseId(idx) }}</td>
+                <td>{{ observationPlayerLabel(formatOffenseId(idx)) }}</td>
                 <td class="value-mono">{{ risk.toFixed(4) }}</td>
                 <td v-if="risk > 0" class="notes highlight">⚠️ Risk</td>
                 <td v-else class="notes">Safe</td>
@@ -15207,6 +15238,12 @@ function offenseSkillDeltaLabel(idx) {
 .token-attn-table td {
   text-align: center;
   white-space: nowrap;
+}
+
+.token-attn-table th,
+.token-attn-table td:first-child {
+  white-space: pre;
+  line-height: 1.4;
 }
 
 .group-label {

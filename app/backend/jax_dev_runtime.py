@@ -65,6 +65,7 @@ from basketworld_jax.env.minimal import (
     token_observation_labels,
 )
 from basketworld_jax.eval.skills import ACTIVE_PLAYER_SKILL_REGISTRY
+from app.backend.situations import situation_status, guard_situation_step
 from app.backend.inference_adapters import (
     get_policy_backend_kind,
     get_policy_capabilities,
@@ -1209,6 +1210,7 @@ class JaxDevRuntime:
         template_id: str | None = None,
         template_mirrored: bool | None = None,
     ) -> dict[str, Any]:
+        self._situation = None
         key = self.jax.random.PRNGKey(int(seed or 0)) if seed is not None else self._next_key()
         self.state = reset_batch_minimal(self.static, self.jnp.asarray([key]), self.jax, self.jnp)
         if self.league_roster_updates is not None:
@@ -1742,6 +1744,7 @@ class JaxDevRuntime:
             return self._step_locked(request, game_state)
 
     def _step_locked(self, request: Any, game_state: Any) -> dict[str, Any]:
+        guard_situation_step(self, request)
         if self.state is None:
             raise RuntimeError("JAX runtime is not initialized.")
         requested_replay_session_id = getattr(request, "replay_session_id", None)
@@ -1938,6 +1941,9 @@ class JaxDevRuntime:
             return self._start_self_play_locked(request, game_state)
 
     def _start_self_play_locked(self, request: Any, game_state: Any) -> dict[str, Any]:
+        guard_situation_step(self, request)
+        if situation_status(self).get("active") and getattr(request, "template_id", None):
+            raise ValueError("Exit Situation mode before loading a start template.")
         fast_mode = bool(getattr(request, "fast_mode", False))
         self._fast_action_mask = None
         self._fast_shot_probability = None
@@ -3903,6 +3909,7 @@ class JaxDevRuntime:
                     legal_inbound_entry_positions.append([int(origin[0] + dq), int(origin[1] + dr)])
 
         state = {
+            "situation": situation_status(self),
             "league_rosters": copy.deepcopy(self.league_roster_identity),
             "fast_mode": True,
             "players_per_side": int(self.environment.players_per_side or 3),
@@ -4292,6 +4299,7 @@ class JaxDevRuntime:
                     legal_inbound_entry_positions.append([int(origin[0] + dq), int(origin[1] + dr)])
 
         state = {
+            "situation": situation_status(self),
             "league_rosters": copy.deepcopy(self.league_roster_identity),
             "players_per_side": int(self.environment.players_per_side or 3),
             "players": int(self.environment.players_per_side or 3),

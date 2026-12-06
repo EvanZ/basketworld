@@ -338,6 +338,8 @@ def load_checkpoint_metadata(path: str | Path) -> dict[str, Any]:
         "source_provenance",
         "resolved_training_config",
         "effective_env_config",
+        # Resume preflight needs persisted matchmaking state without loading tensors.
+        "opponent_pool_state",
     ):
         if key in metadata:
             payload[key] = _from_jsonable(metadata[key])

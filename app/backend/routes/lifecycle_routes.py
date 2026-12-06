@@ -36,6 +36,7 @@ from app.backend.policies import (
 from app.backend.env_access import env_view
 from app.backend.schemas import (
     ActionRequest,
+    SituationRequest,
     InitGameRequest,
     ListPoliciesRequest,
     LoadLeagueRostersRequest,
@@ -1450,3 +1451,16 @@ def reset_turn_state():
         raise HTTPException(status_code=400, detail=str(err)) from err
     except Exception as err:
         raise HTTPException(status_code=500, detail=f"Failed to reset JAX turn state: {err}") from err
+
+
+@router.post("/api/situation")
+def edit_situation(request: SituationRequest):
+    from app.backend.situations import situation_command
+    runtime = getattr(game_state, "jax_runtime", None)
+    if runtime is None:
+        raise HTTPException(status_code=400, detail="Load a JAX checkpoint first.")
+    try:
+        result = situation_command(runtime, game_state, request.command, request.token, request.draft)
+        return jsonable_encoder(result, custom_encoder={np.ndarray: lambda x: x.tolist(), np.generic: lambda x: x.item()})
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err

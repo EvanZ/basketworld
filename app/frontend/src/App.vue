@@ -3,6 +3,8 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { teamDisplayNames } from './utils/teamIdentity';
 import GameSetup from './components/GameSetup.vue';
 import GameBoard from './components/GameBoard.vue';
+import SituationPanel from './components/SituationPanel.vue';
+import { editSituation, setSituationToken, waitForGameRequests } from './services/api';
 import PlayerControls from './components/PlayerControls.vue';
 import LiveBoxScore from './components/LiveBoxScore.vue';
 import TrainingLeagueRosters from './components/TrainingLeagueRosters.vue';
@@ -241,6 +243,130 @@ function buildBoardSelectionActions(actionsTaken, actionsTakenMeta = null) {
 
 const gameState = ref(null);      // For current state and UI logic
 const gameHistory = ref([]);     // For ghost trails
+const situationDraft = ref(null), situationBusy = ref(false), situationError = ref('');
+const situationSelected = ref(null);
+const situationSession = ref({ active: false });
+const situationEvaluation = ref(null), situationPreviewError = ref('');
+const situationDraftKey = computed(() => situationDraft.value ? JSON.stringify([situationSession.value.token, situationDraft.value]) : null);
+const situationDiagnostics = computed(() => situationEvaluation.value?.key === situationDraftKey.value ? situationEvaluation.value.state : null);
+const situationUpdating = computed(() => Boolean(situationDraft.value && !situationDiagnostics.value && !situationPreviewError.value));
+let situationPreviewTimer = null, situationPreviewRequest = null, situationPreviewDisposed = false;
+function scheduleSituationPreview() {
+  clearTimeout(situationPreviewTimer);
+  if (situationPreviewDisposed || !situationDraft.value || situationBusy.value) return;
+  situationPreviewTimer = setTimeout(refreshSituationPreview, 250);
+}
+async function refreshSituationPreview() {
+  if (situationPreviewDisposed || situationPreviewRequest || situationBusy.value || !situationDraft.value) return;
+  const key = situationDraftKey.value, draft = cloneState(situationDraft.value);
+  const request = editSituation('preview', situationSession.value.token, draft);
+  situationPreviewRequest = request;
+  try {
+    const response = await request;
+    if (!situationPreviewDisposed && !situationBusy.value && situationDraftKey.value === key) {
+      situationEvaluation.value = { key, state: response.state };
+      situationPreviewError.value = '';
+    }
+  } catch (error) {
+    if (!situationPreviewDisposed && !situationBusy.value && situationDraftKey.value === key) situationPreviewError.value = error.message;
+  } finally {
+    situationPreviewRequest = null;
+    if (situationDraftKey.value !== key) scheduleSituationPreview();
+  }
+}
+watch([situationDraftKey, situationBusy], () => {
+  situationPreviewError.value = '';
+  if (!situationDraft.value) situationEvaluation.value = null;
+  scheduleSituationPreview();
+});
+const situationActive = computed(() => Boolean(situationSession.value.active));
+const situationPanelState = computed(() => ({ ...gameState.value, situation: situationSession.value }));
+let preSituationView = null;
+watch(() => gameState.value?.situation, (status, previous) => {
+  // Recorded frames describe basketball history, not the current edit session.
+  if ((isReplaying.value || isManualStepping.value) && !situationBusy.value) return;
+  situationSession.value = status || { active: false };
+  setSituationToken(status?.token);
+  if (!status?.active) {
+    if (previous?.active && !situationBusy.value) situationError.value = status?.notice || 'Situation cleared by a game, model, or roster change.';
+    situationDraft.value = null;
+  }
+});
+function situationDraftFromState(state) {
+  return { positions: state.positions.map(p => [...p]), offense_team: state.offense_team === 'team_b' ? 1 : 0,
+    ball_holder: state.ball_holder, shot_clock: state.shot_clock, game_clock_remaining: state.game_clock_remaining,
+    clearance_achieved: Boolean(state.clearance_achieved),
+    offense_clearance: state.positions.map((_, i) => Boolean(state.offense_clearance?.[i])) };
+}
+async function handleSituation(command) {
+  if (situationBusy.value) return;
+  situationBusy.value = true; situationError.value = '';
+  stopSelfPlay();
+  const requestSession = ++gameSessionId;
+  // Prevent earlier asynchronous steps from replacing this boundary in the UI.
+  try {
+    await waitForGameRequests();
+    if (situationPreviewRequest) await situationPreviewRequest.catch(() => {});
+    if (requestSession !== gameSessionId) return;
+    if (command === 'begin') preSituationView = { history: [...gameHistory.value], moves: [...moveHistory.value] };
+    const response = await editSituation(command, situationSession.value.token, situationDraft.value);
+    if (requestSession !== gameSessionId) { setSituationToken(situationSession.value.token); return; }
+    situationSession.value = response.state.situation;
+    if (command === 'begin') {
+      gameState.value = response.state;
+      situationDraft.value = situationDraftFromState(response.state);
+      situationSelected.value = response.state.ball_holder;
+      // An already-running step may have finished while we paused. Preserve
+      // that authoritative endpoint when the user cancels this draft.
+      const last = preSituationView.history.at(-1);
+      if (last?.shot_clock !== response.state.shot_clock || last?.game_clock_remaining !== response.state.game_clock_remaining || JSON.stringify(last?.positions) !== JSON.stringify(response.state.positions)) {
+        preSituationView.history.push(cloneState(response.state));
+      }
+    } else if (command === 'cancel') {
+      situationDraft.value = null; gameState.value = response.state;
+      if (preSituationView) {
+        gameHistory.value = preSituationView.history.map(s => ({ ...s, replay_session_id: response.state.replay_session_id }));
+        if (gameHistory.value.length) gameHistory.value[gameHistory.value.length - 1] = cloneState(response.state);
+        moveHistory.value = preSituationView.moves;
+      }
+    } else if (command === 'exit') {
+      situationDraft.value = null;
+      if (isManualStepping.value || isReplaying.value) handlePatchedGameState(response.state);
+      else {
+        gameState.value = response.state;
+        gameHistory.value = gameHistory.value.map(s => ({ ...s, replay_session_id: response.state.replay_session_id }));
+      }
+    } else {
+      situationDraft.value = null; handlePatchedGameState(response.state);
+      moveHistory.value = []; currentSelections.value = null; lastMctsResults.value = null;
+      reboundPreview.value = null;
+    }
+    syncPolicyProbsFromState(response.state);
+  } catch (err) { situationError.value = err.message; }
+  finally { situationBusy.value = false; }
+}
+function placeSituationPlayer({ cell, valid = true }) {
+  if (!valid) { situationError.value = "Choose an empty hex inside the court."; return; }
+  if (!situationDraft.value || situationBusy.value || situationSelected.value === null) return;
+  const id = situationSelected.value;
+  if (situationDraft.value.positions.some((p, i) => i !== id && p[0] === cell[0] && p[1] === cell[1])) {
+    situationError.value = 'That hex is occupied. Choose an empty hex.'; return;
+  }
+  situationError.value = '';
+  situationDraft.value = { ...situationDraft.value, positions: situationDraft.value.positions.map((p, i) => i === id ? [...cell] : p) };
+}
+const situationPreview = computed(() => {
+  if (!situationDraft.value) return null;
+  const d = situationDraft.value, a = gameState.value.team_a_ids, b = gameState.value.team_b_ids;
+  if (situationDiagnostics.value) return situationDiagnostics.value;
+  return { ...gameState.value, ...d, offense_team: d.offense_team ? 'team_b' : 'team_a',
+    offense_ids: d.offense_team ? b : a, defense_ids: d.offense_team ? a : b,
+    last_action_results: {}, policy_probabilities: null, state_values: null,
+    ep_by_player: null, ball_handler_shot_probability: null, action_mask: null, obs: null, obs_tokens: null,
+    pass_steal_probabilities: null, action_values: null,
+    ball_position: d.positions[d.ball_holder], actions_taken: null };
+});
+
 const showGhostTrails = ref(true);
 const policyProbs = ref(null);   // For AI suggestions
 const templateSandboxMode = ref(false);
@@ -748,10 +874,10 @@ const perPlayerEvalStats = ref({});
 const perIntentEvalStats = ref({});
 const placementPassPreview = ref({});
 const passLabBoardConfig = ref({ active: false, positions: [], ballHolder: null, passProbs: {} });
-const isEvalPlacementMode = computed(() => evalConfig.value.mode === 'custom');
-const isTemplatePlacementMode = computed(() => activeControlsTab.value === 'template');
-const isPassLabPlacementMode = computed(() => activeControlsTab.value === 'pass_lab' && Boolean(passLabBoardConfig.value?.active));
-const isBoardEditingMode = computed(() => isEvalPlacementMode.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value);
+const isEvalPlacementMode = computed(() => !situationActive.value && evalConfig.value.mode === 'custom');
+const isTemplatePlacementMode = computed(() => !situationActive.value && activeControlsTab.value === 'template');
+const isPassLabPlacementMode = computed(() => !situationActive.value && activeControlsTab.value === 'pass_lab' && Boolean(passLabBoardConfig.value?.active));
+const isBoardEditingMode = computed(() => !situationActive.value && (isEvalPlacementMode.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value));
 const boardPlacementEditable = computed(() => {
   if (isTemplatePlacementMode.value || isPassLabPlacementMode.value) return true;
   return Boolean(evalConfig.value.placementEditing);
@@ -772,6 +898,7 @@ const boardPlacementPassProbs = computed(() => {
   return placementPassPreview.value;
 });
 const boardReboundSkillOverrides = computed(() => {
+  if (situationActive.value) return {};
   if (!evalConfig.value.showReboundSkillsOnBoard) return {};
   const values = Array.isArray(evalConfig.value.reboundSkills) ? evalConfig.value.reboundSkills : [];
   if (!values.length || !gameState.value) return {};
@@ -795,7 +922,8 @@ const boardShowCoordinates = computed(() => (
   || Boolean(boardReboundTargetOverlay.value && boardReboundTargetOverlay.value.source !== 'live_rebound_step')
 ));
 const boardDisableBackendValueFetches = computed(() => (
-  fastSelfPlayActive.value
+  Boolean(situationDraft.value) || situationBusy.value
+  || fastSelfPlayActive.value
   || isPlaybookBoardPreviewActive.value
   || isTemplatePlacementMode.value
   || isPassLabPlacementMode.value
@@ -885,7 +1013,7 @@ const sourceHeatmapNeedsSelection = computed(() => (
   reboundHeatmapEnabled.value
   || (positioningHeatmapEnabled.value && !positioningAdvantageMode.value)
 ));
-const sourceHeatmapEnabled = computed(() => sourceHeatmapNeedsSelection.value || positioningAdvantageMode.value);
+const sourceHeatmapEnabled = computed(() => !situationActive.value && (sourceHeatmapNeedsSelection.value || positioningAdvantageMode.value));
 const reboundHeatmapSourceAccumulator = computed(() => {
   const out = {};
   for (const [key, bucket] of Object.entries(reboundAccumulator.value || {})) {
@@ -1235,6 +1363,7 @@ const selectedPlaybookPanel = computed(() => {
   return panels.find((panel) => Number(panel.intent_index) === selected) || panels[0];
 });
 const isPlaybookBoardPreviewActive = computed(() =>
+  !situationActive.value &&
   activeControlsTab.value === 'playbook'
   && !!selectedPlaybookPanel.value?.base_state
 );
@@ -1249,7 +1378,7 @@ const playbookSummaryLabel = computed(() => {
   return `${rollouts} rollouts • ${avgSteps} avg steps • ${avgPasses} avg passes • ${avgShots} avg shots • ${terminated}% terminated`;
 });
 const boardGameHistory = computed(() =>
-  isPlaybookBoardPreviewActive.value
+  situationPreview.value ? [situationPreview.value] : isPlaybookBoardPreviewActive.value
     ? [selectedPlaybookPanel.value?.base_state].filter(Boolean)
     : gameHistory.value
 );
@@ -1269,7 +1398,7 @@ const boardPlaybookOverlay = computed(() =>
     : null
 );
 const boardRenderKey = computed(() => {
-  if (!isPlaybookBoardPreviewActive.value) return `live-${activeControlsTab.value}`;
+  if (!isPlaybookBoardPreviewActive.value) return 'live';
   return [
     'playbook',
     String(selectedPlaybookIntent.value ?? 'none'),
@@ -1281,7 +1410,7 @@ const boardRenderKey = computed(() => {
   ].join('-');
 });
 const boardPolicyProbabilities = computed(() =>
-  (isPlaybookBoardPreviewActive.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value) ? null : policyProbs.value
+  situationDraft.value ? situationDiagnostics.value?.policy_probabilities || null : (isPlaybookBoardPreviewActive.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value) ? null : policyProbs.value
 );
 const boardSelectedActionsDisplay = computed(() =>
   (isPlaybookBoardPreviewActive.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value) ? {} : visibleBoardSelectedActions.value
@@ -1346,6 +1475,7 @@ const visibleBoardStateForOverlay = computed(() => {
 const liveReboundTargetOverlay = computed(() => buildReboundTargetOverlayFromState(visibleBoardStateForOverlay.value));
 
 const boardReboundTargetOverlay = computed(() => {
+  if (situationActive.value) return situationDraft.value ? null : liveReboundTargetOverlay.value;
   if (isPlaybookBoardPreviewActive.value || isBoardEditingMode.value) return null;
   if (boardEvalPositioningOverlay.value) return boardEvalPositioningOverlay.value;
   if (boardEvalReboundOverlay.value) return boardEvalReboundOverlay.value;
@@ -1358,6 +1488,7 @@ const boardReboundTargetOverlay = computed(() => {
   return liveReboundTargetOverlay.value;
 });
 const boardShotAccumulatorDisplay = computed(() => {
+  if (situationActive.value) return {};
   if (reboundHeatmapEnabled.value && (selectedReboundShotKeysDisplay.value.length === 0 || isReboundMultiSelecting.value)) {
     return reboundHeatmapSourceAccumulator.value;
   }
@@ -1372,6 +1503,7 @@ const initialControlsTab = computed(() =>
   templateSandboxMode.value ? 'template' : 'environment'
 );
 const boardShotChartLabelDisplay = computed(() => {
+  if (situationActive.value) return '';
   if (reboundHeatmapEnabled.value && (selectedReboundShotKeysDisplay.value.length === 0 || isReboundMultiSelecting.value)) return 'Select shot source for rebound heatmap';
   if (positioningHeatmapEnabled.value && !positioningAdvantageMode.value && (selectedReboundShotKeysDisplay.value.length === 0 || isReboundMultiSelecting.value)) return 'Select shot source for positioning heatmap';
   return (boardReboundTargetOverlay.value || isPlaybookBoardPreviewActive.value) ? '' : boardShotChartLabel.value;
@@ -1776,6 +1908,8 @@ async function handleTemplateSandboxStarted(setupData = {}) {
 }
 
 async function handleActionsSubmitted(actions) {
+  if (situationDraft.value || situationBusy.value) return;
+  const situationGameSession = gameSessionId;
   if (!gameState.value) return;
   if (isStepRunning.value) {
     console.warn('[App] Step already in progress, ignoring submit.');
@@ -1801,6 +1935,7 @@ async function handleActionsSubmitted(actions) {
       opponentDeterministic.value,
       mctsOptionsForStep.value,
     );
+     if (situationGameSession !== gameSessionId) return;
      if (response.status === 'success') {
       gameState.value = response.state;
       gameHistory.value.push(cloneState(response.state));
@@ -1881,6 +2016,7 @@ async function handleActionsSubmitted(actions) {
       throw new Error(response.message || 'Failed to process step.');
     }
   } catch (err) {
+    if (situationGameSession !== gameSessionId) return;
     error.value = err.message;
     console.error(err);
   } finally {
@@ -1890,6 +2026,7 @@ async function handleActionsSubmitted(actions) {
 }
 
 async function handleResetPositions() {
+  if (situationDraft.value || situationBusy.value) return;
   if (!gameState.value) return;
   if (isShotClockUpdating.value) {
     console.log('[App] Reset already in progress.');
@@ -2332,17 +2469,18 @@ const visibleBoardSelectedActions = computed(() => {
 
 // Handler for Self-Play button click
 function handleSelfPlayButton() {
-  if (templateSandboxMode.value || activeControlsTab.value === 'eval' || activeControlsTab.value === 'template') {
+  if (situationDraft.value || situationBusy.value) return;
+  if (templateSandboxMode.value || (!situationActive.value && (activeControlsTab.value === 'eval' || activeControlsTab.value === 'template'))) {
     console.log('[App] Self-play disabled in sandbox/editing modes');
     return;
   }
-  if (fastSelfPlayMode.value && fastSelfPlayWarming.value) {
+  if (!situationActive.value && fastSelfPlayMode.value && fastSelfPlayWarming.value) {
     console.log('[App] Self-play is waiting for the existing Fast Mode warmup to finish');
     return;
   }
   // Get current selections from PlayerControls. If self-play is configured
   // to reset onto a random template, discard stale actions from the old board.
-  const startTemplateOptions = getRandomStartTemplateOptionsFromControls();
+  const startTemplateOptions = situationActive.value ? null : getRandomStartTemplateOptionsFromControls();
   const preselected = startTemplateOptions ? null : (controlsRef.value?.getSelectedActions?.() || null);
   handleSelfPlay(preselected, startTemplateOptions);
 }
@@ -2420,14 +2558,15 @@ async function toggleFastSelfPlayMode() {
 }
 
 async function handleSelfPlay(preselected = null, startTemplateOptions = null) {
+  if (situationDraft.value || situationBusy.value) return;
   if (!gameState.value || !aiMode.value || selfPlayStarting.value || isSelfPlaying.value) return;
-  if (fastSelfPlayMode.value && fastSelfPlayWarming.value) return;
+  if (!situationActive.value && fastSelfPlayMode.value && fastSelfPlayWarming.value) return;
   // The Self-Play click is also a direct user gesture, so use it to resume
   // music if the browser suspended media while the tab or game was idle.
   startBackgroundMusic();
   const sessionId = ++selfPlaySessionId;
   const activeGameSessionId = ++gameSessionId;
-  const useFastMode = fastSelfPlayMode.value;
+  const useFastMode = fastSelfPlayMode.value && !situationActive.value;
   const mctsOptions = (mctsOptionsForStep.value && mctsOptionsForStep.value.use_mcts) ? mctsOptionsForStep.value : null;
   activeFastSelfPlay.value = useFastMode;
   selfPlayStarting.value = true;
@@ -3293,7 +3432,7 @@ function handleEvalRunRequested(payload) {
 }
 
 const liveButtonsDisabled = computed(() =>
-  templateSandboxMode.value || activeControlsTab.value === 'eval' || activeControlsTab.value === 'template'
+  Boolean(situationDraft.value) || situationBusy.value || templateSandboxMode.value || (!situationActive.value && (activeControlsTab.value === 'eval' || activeControlsTab.value === 'template'))
 );
 
 function animatedFlashKindsForState(state) {
@@ -3510,6 +3649,7 @@ function handleGifRangeBoundaryInput(boundary, event) {
 }
 
 async function handleSaveEpisode() {
+  if (situationDraft.value || situationBusy.value) return;
   if (isSavingEpisode.value || isSelfPlaying.value || selfPlayStarting.value || isStepRunning.value) return;
   isSavingEpisode.value = true;
   cancelEpisodeExport.value = false;
@@ -3676,6 +3816,7 @@ async function handleSaveEpisode() {
 }
 
 async function handleReplay() {
+  if (situationDraft.value || situationBusy.value) return;
   try {
     const res = await replayLastEpisode();
     if (res.status === 'success' && Array.isArray(res.states) && res.states.length > 0) {
@@ -3829,6 +3970,7 @@ function stepBackward() {
 }
 
 function rewindReplay() {
+  if (situationDraft.value || situationBusy.value) return;
   if (replayStates.value.length === 0) return;
   if (isReplaying.value) {
     cancelReplayAnimation();
@@ -3847,6 +3989,12 @@ async function handleLoadLeagueRosters(payload) {
 }
 
 async function handlePlayAgain() {
+  if (situationBusy.value) return;
+  if (situationDraft.value) {
+    // Drain read-only inference before replacing the live runtime/session.
+    await handleSituation('cancel');
+    if (situationDraft.value) return;
+  }
   if (gameState.value?.league_rosters?.player_roster_id) {
     const roster = gameState.value.league_rosters;
     await handleLoadLeagueRosters({
@@ -3858,7 +4006,7 @@ async function handlePlayAgain() {
     });
     return;
   }
-  const startTemplateOptions = getRandomStartTemplateOptionsFromControls();
+  const startTemplateOptions = situationActive.value ? null : getRandomStartTemplateOptionsFromControls();
   const currentMultiPossessionLimit = Number(gameState.value?.multi_possession_limit);
   const canRestartCurrentMultiPossessionGame = (
     gameState.value?.enable_multi_possession
@@ -4161,6 +4309,8 @@ onMounted(() => {
   window.addEventListener('keyup', onKeyup);
 });
 onBeforeUnmount(() => {
+  situationPreviewDisposed = true;
+  clearTimeout(situationPreviewTimer);
   stopSelfPlay();
   stopFastSelfPlayStatusPolling();
   stopEvaluationProgressPolling();
@@ -4317,11 +4467,13 @@ onBeforeUnmount(() => {
           :key="boardRenderKey"
           ref="gameBoardRef"
           :allow3d="true"
-          :animation-paused="isReplayPaused"
+          :animation-paused="isReplayPaused || !!situationDraft || situationBusy"
           :animation-duration="isSelfPlaying ? Math.max(120, Number(selfPlayStepIntervalMs) || 0) : moveTransitionMs"
           :capture-progress="threeProgressForCapture"
           :capture-time-ms="threeTimeForCapture"
-          :game-history="boardGameHistory" 
+          :game-history="boardGameHistory"
+          :situation-editing="!!situationDraft" :situation-selected="situationSelected"
+          @situation-select="situationSelected = $event" @situation-place="placeSituationPlayer"
           :show-ghost-trails="showGhostTrails"
           :player-ai="aiMode"
           :player-deterministic="playerDeterministic"
@@ -4346,12 +4498,12 @@ onBeforeUnmount(() => {
           :selected-shot-cells="sourceHeatmapNeedsSelection ? selectedReboundShotKeysDisplay : []"
           :hide-players="sourceHeatmapEnabled"
           :hide-clock-overlays="sourceHeatmapEnabled"
-          :show-rebound-skills="evalConfig.showReboundSkillsOnBoard"
+          :show-rebound-skills="!situationActive && evalConfig.showReboundSkillsOnBoard"
           :rebound-skill-overrides="boardReboundSkillOverrides"
           :rebound-target-overlay="boardReboundTargetOverlay"
           :show-rebound-distribution="showLastReboundDistribution"
-          :hide-pass-rays="reboundPreviewEnabled"
-          :show-rebound-preview-shot-trajectory="reboundPreviewEnabled"
+          :hide-pass-rays="!situationActive && reboundPreviewEnabled"
+          :show-rebound-preview-shot-trajectory="!situationActive && reboundPreviewEnabled"
           :placement-mode="isBoardEditingMode"
           :placement-editable="boardPlacementEditable"
           :placement-positions="boardPlacementPositions"
@@ -4378,9 +4530,19 @@ onBeforeUnmount(() => {
           :rebound-progress="reboundProgressForCapture"
           :show-end-game-outcome="showEndGameOutcomeForCapture"
           :disable-backend-value-fetches="boardDisableBackendValueFetches"
-          :allow-position-drag="!isPlaybookBoardPreviewActive"
-          :allow-shot-clock-adjustment="!isPlaybookBoardPreviewActive"
-        />
+          :allow-position-drag="!isPlaybookBoardPreviewActive && !situationActive && !situationBusy"
+          :allow-shot-clock-adjustment="!isPlaybookBoardPreviewActive && !situationDraft && !situationBusy"
+        >
+          <template #situation>
+            <SituationPanel :state="situationPanelState" v-model:draft="situationDraft" :busy="situationBusy" :error="situationError || situationPreviewError" :updating="situationUpdating"
+              :selected="situationSelected" :names="playerDisplayNames" :numbers="playerJerseyNumbers"
+              :playing="isSelfPlaying || selfPlayStarting"
+              :can-play="aiMode"
+              :disabled="isLoading || isStepRunning || isBallHolderUpdating || isReplaying || isManualStepping || isEvaluating || isPolicySwapping || templateSandboxMode || disableTransitionsForCapture"
+              @select="situationSelected = $event" @command="handleSituation"
+              @step="handleActionsSubmitted({})" @play="handleSelfPlayButton" @pause="stopSelfPlay" />
+          </template>
+        </GameBoard>
         <AssistSankey
           v-if="!isBoardEditingMode && hasAssistSankeyData && !isPlaybookBoardPreviewActive"
           :links="assistSankeyLinks"
@@ -4392,9 +4554,9 @@ onBeforeUnmount(() => {
       <div class="controls-area">
         <PlayerControls 
             :key="controlsKey"
-            :game-state="gameState" 
+            :game-state="situationPreview || gameState"
             v-model:activePlayerId="activePlayerId"
-            :disabled="false"
+            :disabled="situationBusy || !!situationDraft"
             :is-replaying="isReplaying"
             :is-manual-stepping="isManualStepping"
             :is-evaluating="isEvaluating"
@@ -4493,6 +4655,7 @@ onBeforeUnmount(() => {
           <button 
             @click="handlePlayAgain" 
             class="action-button new-game-button"
+            :disabled="situationBusy"
           >
             New Game
           </button>
@@ -4640,7 +4803,7 @@ onBeforeUnmount(() => {
               </select>
             </label>
             <button v-if="isSavingEpisode" type="button" @click="cancelEpisodeExport = true" :disabled="cancelEpisodeExport || episodeEncoding" :title="episodeEncoding ? 'Encoding is finishing' : 'Cancel frame capture and upload'">Cancel export</button>
-            <button @click="handleSaveEpisode" class="save-episode-button" :disabled="isSavingEpisode || isSelfPlaying || selfPlayStarting || isStepRunning" :title="isSelfPlaying ? 'Pause self-play before exporting' : 'Export the selected recorded frames'">
+            <button @click="handleSaveEpisode" class="save-episode-button" :disabled="isSavingEpisode || isSelfPlaying || selfPlayStarting || isStepRunning || !!situationDraft || situationBusy" :title="isSelfPlaying ? 'Pause self-play before exporting' : 'Export the selected recorded frames'">
               {{ isSavingEpisode ? episodeSaveProgress : `Save ${episodeExportFormat.toUpperCase()}` }}
             </button>
           </div>
@@ -4695,10 +4858,10 @@ onBeforeUnmount(() => {
         </div>
         
         <div v-if="(isManualStepping || isReplaying) && canReplay" class="replay-controls">
-          <button @click="handleReplay" class="replay-button" :disabled="isReplaying" title="Replay (animated)">
+          <button @click="handleReplay" class="replay-button" :disabled="isReplaying || !!situationDraft || situationBusy" title="Replay (animated)">
             <font-awesome-icon :icon="['fas', 'redo']" />
           </button>
-          <button @click="rewindReplay" class="replay-button" :disabled="replayStates.length === 0" title="Rewind to first step">
+          <button @click="rewindReplay" class="replay-button" :disabled="replayStates.length === 0 || !!situationDraft || situationBusy" title="Rewind to first step">
             <font-awesome-icon :icon="['fas', 'backward-step']" />
           </button>
           <button

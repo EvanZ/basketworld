@@ -110,6 +110,7 @@ class ReboundPreviewRequest(BaseModel):
 
 
 class ActionRequest(BaseModel):
+    situation_token: str | None = None
     actions: dict[str, object]  # Accept ints, action names, or structured payloads like {type:"PASS", target:id}.
     player_deterministic: bool | None = None
     opponent_deterministic: bool | None = None
@@ -196,6 +197,7 @@ class LoadLeagueRostersRequest(BaseModel):
 
 
 class StartSelfPlayRequest(BaseModel):
+    situation_token: str | None = None
     template_id: str | None = None
     template_mirrored: bool | None = None
     template_seed: int | None = None
@@ -312,3 +314,9 @@ class PlayableDemoTakeoverRequest(BaseModel):
 class PlayableStepRequest(BaseModel):
     actions: dict[str, object]
     auto_user_actions: bool = False
+
+
+class SituationRequest(BaseModel):
+    command: Literal["begin", "preview", "apply", "cancel", "reset", "exit"]
+    token: str | None = None
+    draft: dict | None = None

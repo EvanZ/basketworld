@@ -195,7 +195,7 @@ export async function saveStartTemplateLibrary(path, library) {
   return response.json();
 }
 
-export async function stepGame(actions, playerDeterministic = null, opponentDeterministic = null, mctsOptions = null, fastMode = false, replaySessionId = null) {
+async function stepGameRequest(actions, playerDeterministic = null, opponentDeterministic = null, mctsOptions = null, fastMode = false, replaySessionId = null) {
     console.log('[API] Sending step request with actions:', actions, 'playerDeterministic:', playerDeterministic, 'opponentDeterministic:', opponentDeterministic, 'mctsOptions:', mctsOptions, 'fastMode:', fastMode);
     const response = await fetch(`${API_BASE_URL}/api/step`, {
         method: 'POST',
@@ -203,7 +203,8 @@ export async function stepGame(actions, playerDeterministic = null, opponentDete
             'Content-Type': 'application/json',
         },
         body: JSON.stringify({ 
-            actions, 
+            actions,
+            situation_token: situationToken,
             player_deterministic: playerDeterministic,
             opponent_deterministic: opponentDeterministic,
             replay_session_id: replaySessionId,
@@ -388,7 +389,7 @@ export async function loadLeagueRosters(payload) {
     return data;
 }
 
-export async function startSelfPlay(options = null, fastMode = false) {
+async function startSelfPlayRequest(options = null, fastMode = false) {
     const payload = options && typeof options === 'object'
         ? {
             template_id: options.templateId || null,
@@ -397,6 +398,7 @@ export async function startSelfPlay(options = null, fastMode = false) {
         }
         : {};
     payload.fast_mode = Boolean(fastMode);
+    payload.situation_token = situationToken;
     const response = await fetch(`${API_BASE_URL}/api/start_self_play`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1039,4 +1041,29 @@ export async function getSkillRatingsReport(path) {
   const query = new URLSearchParams({ path });
   const response = await fetch(`${API_BASE_URL}/api/skill-ratings/report?${query.toString()}`);
   return parseSkillRatingsResponse(response, 'Failed to load Skill Ratings report');
+}
+
+// All state-changing playback requests are drained before a situation boundary.
+let situationToken = null;
+const pendingGameRequests = new Set();
+export function setSituationToken(value) { situationToken = value || null; }
+function trackGameRequest(promise) {
+    pendingGameRequests.add(promise);
+    promise.then(() => pendingGameRequests.delete(promise), () => pendingGameRequests.delete(promise));
+    return promise;
+}
+export function stepGame(...args) { return trackGameRequest(stepGameRequest(...args)); }
+export function startSelfPlay(...args) { return trackGameRequest(startSelfPlayRequest(...args)); }
+export async function waitForGameRequests() {
+    while (pendingGameRequests.size) await Promise.allSettled([...pendingGameRequests]);
+}
+export async function editSituation(command, token = null, draft = null) {
+    const response = await fetch(`${API_BASE_URL}/api/situation`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, token, draft }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Situation operation failed');
+    if (command !== 'preview') setSituationToken(data.state?.situation?.token);
+    return data;
 }

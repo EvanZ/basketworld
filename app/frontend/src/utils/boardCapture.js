@@ -53,8 +53,17 @@ function inlineStyles(source, target) {
   }
 }
 
-async function renderBoardToCanvas(board, { scale = 2, width: targetWidth } = {}) {
+async function renderBoardToCanvas(board, { scale = 2, width: targetWidth, viewportOnly = false } = {}) {
   if (!board) throw new Error('Game board is unavailable for capture');
+  if (viewportOnly) {
+    const viewport = board.querySelector('.three-court-viewport');
+    if (!viewport || !viewport.getBoundingClientRect().width || !viewport.getBoundingClientRect().height) {
+      throw new Error('3D viewport is unavailable for capture');
+    }
+    // Preserve the current camera and composite both the WebGL court and
+    // screen-space annotations, excluding the surrounding scoreboard/controls.
+    board = viewport;
+  }
   await document.fonts.ready;
   const fontCss = await embeddedFontCss();
   const boardRect = board.getBoundingClientRect();

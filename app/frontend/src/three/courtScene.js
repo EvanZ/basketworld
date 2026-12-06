@@ -20,7 +20,7 @@ const colors = ['#007bff', '#dc3545'];
 // All geometry, materials and textures belong to this scene and are released on
 // unmount. Shared primitive geometries keep both allocation and draw cost small.
 export class CourtScene {
-  constructor(canvas, { onSelect, onChange, onError, policyCanvas } = {}) {
+  constructor(canvas, { onSelect, onPlace, onChange, onError, policyCanvas } = {}) {
     this.canvas = canvas;
     this.policyCanvas = policyCanvas; this.policyLabels = [];
     this.onChange = onChange;
@@ -64,18 +64,80 @@ export class CourtScene {
     this.floorFg.visible = false; this.scene.add(this.floorFg);
     this.ball = createBasketball(); this.scene.add(this.ball);
     this.raycaster = new THREE.Raycaster(); this.pointer = new THREE.Vector2();
-    canvas.addEventListener('pointerdown', this.down = (event) => { this.downPoint = [event.clientX, event.clientY]; });
+    this.bindPointerHandlers({ onSelect, onPlace });
+    canvas.addEventListener('webglcontextlost', this.contextLost = (event) => { event.preventDefault(); onError?.(new Error('3D graphics context was lost.')); });
+    this.resizeObserver = new ResizeObserver(() => this.resize()); this.resizeObserver.observe(canvas);
+  }
+  // Rebind on renderer hot updates as well: replacing the prototype alone
+  // leaves constructor closures (and their old picking rules) on a live court.
+  bindPointerHandlers({ onSelect, onPlace }) {
+    const canvas = this.canvas;
+    canvas.removeEventListener('pointerdown', this.down);
+    canvas.removeEventListener('pointerup', this.up);
+    canvas.removeEventListener('pointermove', this.situationHover);
+    canvas.addEventListener('pointerdown', this.down = (event) => {
+      this.downPoint = [event.clientX, event.clientY]; this.pointerDragged = false;
+    });
     canvas.addEventListener('pointerup', this.up = (event) => {
-      if (!this.controls.enabled || this.cameraTool === 'pan' || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (!this.downPoint || Math.hypot(event.clientX - this.downPoint[0], event.clientY - this.downPoint[1]) > 5) return;
+      if (!this.controls.enabled || (this.cameraTool === 'pan' && !this.situationEditing) || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (!this.downPoint || this.pointerDragged || Math.hypot(event.clientX - this.downPoint[0], event.clientY - this.downPoint[1]) > 5) return;
       const rect = canvas.getBoundingClientRect();
       this.pointer.set(2 * (event.clientX - rect.left) / rect.width - 1, 1 - 2 * (event.clientY - rect.top) / rect.height);
       this.raycaster.setFromCamera(this.pointer, this.camera);
       const hit = this.raycaster.intersectObjects(this.avatars.children, true).find((item) => !item.object.isSprite);
       if (hit) { let node = hit.object; while (node && node.userData.playerId === undefined) node = node.parent; if (node) onSelect?.(node.userData.playerId); }
+      else if (this.situationEditing) { const placement = this.pickSituationHex(); if (placement) onPlace?.(placement); }
     });
-    canvas.addEventListener('webglcontextlost', this.contextLost = (event) => { event.preventDefault(); onError?.(new Error('3D graphics context was lost.')); });
-    this.resizeObserver = new ResizeObserver(() => this.resize()); this.resizeObserver.observe(canvas);
+    if (!this.situationMarker) {
+      this.situationMarker = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(
+        Array.from({ length: 6 }, (_, i) => new THREE.Vector3(HEX_RADIUS * Math.cos(Math.PI / 6 + i * Math.PI / 3), .045, HEX_RADIUS * Math.sin(Math.PI / 6 + i * Math.PI / 3)))
+      ), new THREE.LineBasicMaterial({ color: '#ffdd44', depthTest: false }));
+      this.situationMarker.visible = false; this.situationMarker.renderOrder = 100; this.scene.add(this.situationMarker);
+    }
+    canvas.addEventListener('pointermove', this.situationHover = event => {
+      if (event.buttons && this.downPoint && Math.hypot(event.clientX - this.downPoint[0], event.clientY - this.downPoint[1]) > 5) this.pointerDragged = true;
+      if (!this.situationEditing || event.buttons) return;
+      const rect = canvas.getBoundingClientRect();
+      this.pointer.set(2 * (event.clientX - rect.left) / rect.width - 1, 1 - 2 * (event.clientY - rect.top) / rect.height);
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      const placement = this.pickSituationHex();
+      this.situationMarker.visible = Boolean(placement);
+      if (placement) { this.situationMarker.position.set(...axial(placement.cell)); this.situationMarker.material.color.set(placement.valid ? '#ffdd44' : '#ff3344'); }
+      this.render();
+    });
+  }
+  pickSituationHex() {
+    if (!this.plan) return null;
+    const point = this.raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+    if (!point) return null;
+    let closest = null, distance = Infinity;
+    for (const cell of courtCells(this.plan.state)) {
+      const center = cell.position, d = Math.hypot(center[0] - point.x, center[2] - point.z);
+      if (d < distance) { closest = [cell.q, cell.r]; distance = d; }
+    }
+    if (!closest) return null;
+    const occupied = this.plan.state.positions.some((p, i) => i !== this.situationSelected && p[0] === closest[0] && p[1] === closest[1]);
+    return { cell: closest, valid: distance <= HEX_RADIUS && !occupied };
+  }
+  updateSituationSelection(playerId) {
+    const player = this.situationEditing && this.players[playerId];
+    if (!player) { if (this.situationArrow) this.situationArrow.visible = false; return; }
+    if (!this.situationArrow) {
+      const canvas = document.createElement('canvas'); canvas.width = 96; canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      ctx.beginPath(); ctx.moveTo(31, 8); ctx.lineTo(65, 8); ctx.lineTo(65, 67);
+      ctx.lineTo(88, 67); ctx.lineTo(48, 120); ctx.lineTo(8, 67); ctx.lineTo(31, 67); ctx.closePath();
+      ctx.fillStyle = '#ffdd44'; ctx.strokeStyle = '#13202c'; ctx.lineWidth = 7; ctx.lineJoin = 'round'; ctx.fill(); ctx.stroke();
+      const texture = new THREE.CanvasTexture(canvas); texture.colorSpace = THREE.SRGBColorSpace;
+      this.situationArrow = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false, depthWrite: false, toneMapped: false }));
+      // Anchor the tip at the head. A screen-facing arrow stays legible from
+      // the overhead view too, where a vertical 3D cone would be foreshortened.
+      this.situationArrow.center.set(.5, 0); this.situationArrow.scale.set(.45, .6, 1);
+      this.situationArrow.renderOrder = 101; this.scene.add(this.situationArrow);
+    }
+    this.situationArrow.visible = true; this.situationArrow.userData.playerId = playerId;
+    player.head.getWorldPosition(this.situationArrow.position);
+    this.situationArrow.position.y += player.dimensions.headHeight / 2 + .07;
   }
   setCameraTool(tool = 'orbit') {
     this.cameraTool = tool === 'pan' ? 'pan' : 'orbit';
@@ -515,7 +577,6 @@ export class CourtScene {
       this.floorFg.position.set(fgPose.position[0] + Math.sin(fgPose.facing) * .65, .058,
         fgPose.position[2] + Math.cos(fgPose.facing) * .65);
     }
-    const policyBadges = new Set(this.policyLabels.filter(label => !label.direction && !label.floor).map(label => label.playerId));
     this.grid.visible = grid;
     for (let i = 0; i < this.players.length; i++) {
       const p = this.players[i], pose = frame.poses[i], d = p.dimensions;
@@ -526,7 +587,11 @@ export class CourtScene {
       p.body.rotation.set(0, pose.facing, 0);
       p.shadow.material.opacity = 1 - Math.min(.65, pose.jump * .55);
       p.shadow.scale.setScalar(1 + pose.jump * .25);
-      p.head.rotation.y = pose.headYaw; p.label.visible = names && !policyBadges.has(i); p.ring.scale.setScalar(i === activePlayerId ? 1.3 : 1);
+      p.head.rotation.y = pose.headYaw;
+      p.label.visible = names;
+      p.ring.scale.setScalar(i === activePlayerId ? 1.3 : 1);
+      p.ring.userData.teamColor ??= p.ring.material.color.getHex();
+      p.ring.material.color.set(this.situationEditing && i === activePlayerId ? '#ffdd44' : p.ring.userData.teamColor);
       const handTargets = [];
       for (let side = 0; side < 2; side++) {
         const sign = side === 0 ? -1 : 1, leg = p.legs[side];
@@ -585,6 +650,7 @@ export class CourtScene {
     }
     this.ball.position.set(...frame.ball); this.ball.rotation.set(progress * 8, progress * 5, 0);
     this.avatars.updateMatrixWorld(true);
+    this.updateSituationSelection(activePlayerId);
     for (const { nodes, mesh } of this.batches) {
       nodes.forEach((node, index) => mesh.setMatrixAt(index, node.matrixWorld));
       mesh.instanceMatrix.needsUpdate = true;
@@ -636,10 +702,53 @@ export class CourtScene {
       if (!top || !foot) return [];
       return [{ x: Math.min(top[0], foot[0]) - 13, y: Math.min(top[1], foot[1]), width: Math.abs(top[0] - foot[0]) + 26, height: Math.abs(foot[1] - top[1]) }];
     });
-    paintPolicyOverlay(this.policyCanvas, this.policyLabels.filter(label => !label.floor), label => {
+    // The selection pointer is a camera-facing sprite, so reserve its projected
+    // rectangle as the camera moves rather than a fixed offset above the player.
+    if (this.situationArrow?.visible) {
+      const arrow = this.situationArrow;
+      const position = arrow.getWorldPosition(new THREE.Vector3());
+      const scale = arrow.getWorldScale(new THREE.Vector3());
+      const corners = [[0, 0], [1, 0], [1, 1], [0, 1]].map(([x, y]) => project(
+        new THREE.Vector3((x - arrow.center.x) * scale.x, (y - arrow.center.y) * scale.y, 0)
+          .applyQuaternion(this.camera.quaternion).add(position)));
+      if (corners.every(Boolean)) {
+        const xs = corners.map(point => point[0]), ys = corners.map(point => point[1]);
+        obstacles.push({ x: Math.min(...xs) - 6, y: Math.min(...ys) - 6,
+          width: Math.max(...xs) - Math.min(...xs) + 12, height: Math.max(...ys) - Math.min(...ys) + 12 });
+      }
+    }
+    // Keep screen-space badges clear of the shot percentage painted on the floor.
+    if (this.floorFg.visible) {
+      const corners = [[-.45, -.225], [.45, -.225], [.45, .225], [-.45, .225]]
+        .map(([x, y]) => project(this.floorFg.localToWorld(new THREE.Vector3(x, y, 0))));
+      if (corners.every(Boolean)) {
+        const xs = corners.map(point => point[0]), ys = corners.map(point => point[1]);
+        obstacles.push({ x: Math.min(...xs) - 5, y: Math.min(...ys) - 5,
+          width: Math.max(...xs) - Math.min(...xs) + 10, height: Math.max(...ys) - Math.min(...ys) + 10 });
+      }
+    }
+    paintPolicyOverlay(this.policyCanvas, this.policyLabels.filter(label => !label.floor), (label, endpoint) => {
       const pose = this.frame.poses[label.playerId], p = this.players[label.playerId];
       if (!pose || !p) return null;
       const point = v3(pose.position);
+      if (label.shoot) {
+        // Project a world-space arc so it follows camera orbit, pan, and export framing.
+        point.y += p.dimensions.height + pose.jump;
+        const target = v3(axial(this.plan.state.basket_position || [0, 0])); target.y = 3.05;
+        const t = typeof endpoint === 'number' ? endpoint : .5;
+        const rise = Math.max(1, point.distanceTo(target) * .2);
+        point.lerp(target, t); point.y += 4 * t * (1 - t) * rise;
+        return project(point);
+      }
+      if (label.pass && label.receiverId !== null) {
+        const receiver = this.frame.poses[label.receiverId];
+        if (!receiver) return null;
+        const target = v3(receiver.position);
+        if (endpoint === 'target') point.copy(target);
+        else if (endpoint !== 'source') point.lerp(target, .55);
+        point.y += .8;
+        return project(point);
+      }
       if (label.direction) point.add(v3(axial(label.direction))).y = .12;
       else point.y += p.dimensions.height + pose.jump + .25;
       return project(point);
@@ -657,7 +766,8 @@ export class CourtScene {
   dispose() {
     if (this.disposed) return; this.disposed = true;
     this.resizeObserver.disconnect(); this.controls.removeEventListener('change', this.changed); this.controls.dispose();
-    this.canvas.removeEventListener('pointerdown', this.down); this.canvas.removeEventListener('pointerup', this.up); this.canvas.removeEventListener('webglcontextlost', this.contextLost);
+    this.canvas.removeEventListener('pointerdown', this.down); this.canvas.removeEventListener('pointerup', this.up);
+    this.canvas.removeEventListener('pointermove', this.situationHover); this.canvas.removeEventListener('webglcontextlost', this.contextLost);
     this.clearGroup(this.scene); for (const g of this.geometry.values()) g.dispose(); for (const m of this.materials.values()) m.dispose(); this.renderer.dispose(); this.renderer.forceContextLoss();
   }
 }
