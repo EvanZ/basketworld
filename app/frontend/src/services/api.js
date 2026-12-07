@@ -1057,13 +1057,22 @@ export function startSelfPlay(...args) { return trackGameRequest(startSelfPlayRe
 export async function waitForGameRequests() {
     while (pendingGameRequests.size) await Promise.allSettled([...pendingGameRequests]);
 }
-export async function editSituation(command, token = null, draft = null) {
+export async function editSituation(command, token = null, draft = null, frameId = null) {
     const response = await fetch(`${API_BASE_URL}/api/situation`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command, token, draft }),
+        body: JSON.stringify({ command, token, draft, frame_id: frameId }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || 'Situation operation failed');
     if (command !== 'preview') setSituationToken(data.state?.situation?.token);
+    return data;
+}
+
+export async function situationAnalysisRequest(path = '', payload = undefined) {
+    const response = await fetch(`${API_BASE_URL}/api/situation/analyses${path}`, payload === undefined ? {} : {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Action comparison request failed');
     return data;
 }

@@ -92,6 +92,10 @@ def write_training_status(
         "active_end_to_end_steps_per_sec",
         "train_loop_steps_per_sec",
         "train_loop_elapsed_sec",
+        "rollout_elapsed_sec",
+        "ppo_update_elapsed_sec",
+        "rollout_time_pct",
+        "ppo_update_time_pct",
     ):
         value = (metrics or {}).get(key)
         if isinstance(value, (int, float)):

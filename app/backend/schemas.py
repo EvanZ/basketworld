@@ -320,3 +320,17 @@ class SituationRequest(BaseModel):
     command: Literal["begin", "preview", "apply", "cancel", "reset", "exit"]
     token: str | None = None
     draft: dict | None = None
+    frame_id: str | None = Field(default=None, max_length=64)
+
+
+class SituationAnalysisRequest(BaseModel):
+    token: str
+    selected_player: int = Field(ge=0, le=19)
+    draft: dict | None = None
+    rollouts_per_action: int = Field(default=512, ge=1, le=10000)
+    seed: int = Field(default=1, ge=0, le=4294967295)
+    player_deterministic: bool = False
+    opponent_deterministic: bool = True
+    names: dict[str, str] = Field(default_factory=dict)
+    numbers: dict[str, str] = Field(default_factory=dict)
+    context_key: str = Field(default='', max_length=100000)

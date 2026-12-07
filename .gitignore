@@ -120,3 +120,6 @@ app/frontend/public/roundball-rock.wav
 
 # keep social preview asset in repo
 !app/frontend/public/social-splash.jpg
+
+# Local saved Situation action comparisons.
+var/situation_analyses/

@@ -19,9 +19,13 @@ export function paintBackboardEstimate(canvas, estimate) {
 
 export function basketClockValues(state) {
   const clock = clockPresentation(state);
-  const shot = Number(state?.shot_clock);
+  const setup = state?.game_phase === 'check_setup';
+  const check = state?.game_phase === 'awaiting_check';
+  const value = setup ? state?.check_setup_steps_remaining : check ? state?.check_steps_remaining : state?.shot_clock;
+  const shot = Number(value);
   return { game: clock.gameClockMode ? clock.gameClock : '--:--',
-    shot: state?.shot_clock == null || !Number.isFinite(shot) ? '--' : String(Math.max(0, Math.floor(shot))),
+    shot: value == null || !Number.isFinite(shot) ? '--' : String(Math.max(0, Math.floor(shot))),
+    shotLabel: setup ? 'SETUP' : check ? 'CHECK' : 'SHOT',
     period: clock.gameClockMode ? clock.periodLabel : 'GAME', running: clock.clockRunning };
 }
 
@@ -60,6 +64,6 @@ export function paintBasketClock(canvas, values) {
   ctx.fillText(values.period,256,34);
   digits(ctx,values.game,256,65,125,'#ffd36b',448);
   ctx.fillStyle='#303b41';ctx.fillRect(30,214,452,3);
-  ctx.fillStyle='#aab7bf';ctx.font='bold 24px sans-serif';ctx.fillText('SHOT',256,248);
+  ctx.fillStyle='#aab7bf';ctx.font='bold 24px sans-serif';ctx.fillText(values.shotLabel || 'SHOT',256,248);
   digits(ctx,values.shot,256,285,195,'#ff493b',400);
 }

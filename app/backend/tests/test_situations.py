@@ -50,6 +50,78 @@ def assert_state_equal(a, b):
         np.testing.assert_array_equal(getattr(a, field), getattr(b, field), err_msg=field)
 
 
+def test_untouched_preview_comparison_and_apply_preserve_live_history(session, monkeypatch):
+    from app.backend import situation_analysis
+    from app.backend.schemas import SituationAnalysisRequest
+
+    runtime, game = session
+    history_fields = ("pressure_exposure", "offense_lane_steps", "defense_lane_steps",
+                      "assist_active", "assist_expires_at", "assist_passer", "assist_recipient",
+                      "intent_age", "defense_intent_age", "intent_commitment_remaining",
+                      "defense_intent_commitment_remaining", "live_possession_steps",
+                      "possession_game_clock_seconds", "rebound_reward_advance_paid", "cached_phi")
+    runtime.state = runtime.state._replace(**{
+        name: runtime.jnp.ones_like(getattr(runtime.state, name)) for name in history_fields
+    })
+    runtime._last_completed_pass_boundary = True
+    game.episode_states = [{"previous": True}]
+    game.actions_log = [[1] * runtime.n_players]
+    game.prev_obs = {"previous_observation": True}
+    original_state = runtime.state
+    started = command(session, 'begin')
+    draft = draft_from(started)
+    before = runtime.capture_snapshot()
+    original_diagnostics = runtime.get_full_game_state
+    diagnostic_states = []
+
+    def diagnostics(*args, **kwargs):
+        diagnostic_states.append(runtime.state)
+        return original_diagnostics(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, 'get_full_game_state', diagnostics)
+    command(session, 'preview', draft)
+    assert_state_equal(diagnostic_states[-1], original_state)
+    assert_state_equal(runtime.state, original_state)
+    np.testing.assert_array_equal(runtime._rng_key, before['rng_key'])
+    np.testing.assert_array_equal(runtime.raw_model._sample_key, before['raw_model_sample_key'])
+
+    request = SituationAnalysisRequest(token=situation_status(runtime)['token'], draft=draft,
+                                      selected_player=runtime.ball_holder, rollouts_per_action=2)
+    evaluator, arrays, metadata = situation_analysis.capture(runtime, request)
+    assert not metadata['constructed']
+    assert_state_equal(evaluator.state, original_state)
+    for field in original_state._fields:
+        np.testing.assert_array_equal(arrays[field], getattr(original_state, field))
+    assert_state_equal(runtime.state, original_state)
+
+    # Previewing a real edit must not destroy the original state's history;
+    # undoing that edit restores the unmodified preview and comparison paths.
+    edited = {**draft, 'shot_clock': draft['shot_clock'] - 1}
+    command(session, 'preview', edited)
+    assert not np.asarray(diagnostic_states[-1].assist_active).any()
+    assert_state_equal(runtime.state, original_state)
+    changed_request = request.model_copy(update={'draft': edited})
+    changed, _, changed_meta = situation_analysis.capture(runtime, changed_request)
+    assert changed_meta['constructed']
+    assert not np.asarray(changed.state.assist_active).any()
+    command(session, 'preview', draft)
+    assert_state_equal(diagnostic_states[-1], original_state)
+    reverted, _, reverted_meta = situation_analysis.capture(runtime, request)
+    assert not reverted_meta['constructed']
+    assert_state_equal(reverted.state, original_state)
+
+    applied = situation_command(runtime, game, 'apply', situation_status(runtime)['token'], draft)
+    assert applied['history_reset'] is False
+    assert_state_equal(runtime.state, original_state)
+    assert runtime._last_completed_pass_boundary
+    assert game.prev_obs == {"previous_observation": True}
+    assert game.actions_log == [[1] * runtime.n_players]
+    assert game.episode_states[0]['previous']
+    assert len(game.episode_states) == 1
+    command(session, 'reset')
+    assert_state_equal(runtime.state, original_state)
+
+
 def test_apply_updates_authoritative_state_and_clears_transient_causality(session):
     runtime, game = session
     runtime.state = runtime.state._replace(

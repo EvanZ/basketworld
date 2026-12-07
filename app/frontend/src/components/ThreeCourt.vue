@@ -22,17 +22,26 @@ import { DEFAULT_PHYSIQUE, migratePhysiqueSettings, validatePhysique, physiqueRo
 
 const props = defineProps({
   history: { type: Array, required: true }, active: Boolean, paused: Boolean,
+  playbackRunning: Boolean,
   situationEditing: Boolean, situationSelected: { type: Number, default: null },
   duration: { type: Number, default: 900 }, captureMode: Boolean,
   captureProgress: { type: Number, default: 1 }, activePlayerId: Number,
   captureTimeMs: { type: Number, default: null },
   names: { type: Object, default: () => ({}) }, numbers: { type: Object, default: () => ({}) },
+  skillMetadata: { type: Object, default: () => ({}) },
   policyLabels: { type: Array, default: () => ([]) },
 });
 const emit = defineEmits(['select', 'place', 'error']);
 const canvas = ref(null), policyCanvas = ref(null), showGrid = ref(true), showNames = ref(true);
 const cameraTool = ref('orbit');
 const showJumbotron = ref(true);
+// Reloading this component rebuilds the WebGL material after renderer edits.
+const showSkillBoard = ref(true), pinnedSkillPlayer = ref(null);
+watch(() => props.playbackRunning, running => { if (running) pinnedSkillPlayer.value = null; });
+function selectPlayer(id) {
+  if (!props.playbackRunning) pinnedSkillPlayer.value = id;
+  emit('select', id);
+}
 const storageKey = 'basketworld.3d.physique.v1';
 function loadSettings() {
   try { const saved = JSON.parse(localStorage.getItem(storageKey)); const merged = migratePhysiqueSettings(saved || {}); if (!validatePhysique(merged)) return merged; } catch (_) { /* optional browser storage */ }
@@ -85,7 +94,7 @@ let visualTimeMs = 0;
 function updateRenderer(Renderer) {
   if (!scene || !plans.length) return;
   Object.setPrototypeOf(scene, Renderer.prototype);
-  scene.bindPointerHandlers({ onSelect: id => emit('select', id), onPlace: value => emit('place', value) });
+  scene.bindPointerHandlers({ onSelect: selectPlayer, onPlace: value => emit('place', value) });
   // A renderer edit can change clothing without changing roster inputs.
   delete scene.rosterKey;
   if (scene.floorFg) delete scene.floorFg.userData.paintKey;
@@ -102,6 +111,10 @@ function draw() {
     scene.policyLabels = props.policyLabels;
     scene.situationEditing = props.situationEditing;
     scene.situationSelected = props.situationSelected;
+    scene.skillBoardVisible = showSkillBoard.value;
+    scene.skillBoardMetadata = props.skillMetadata;
+    const lastHolder = [...props.history].reverse().find(state => Number.isInteger(state.ball_holder) && state.ball_holder >= 0)?.ball_holder;
+    scene.skillBoardPlayer = pinnedSkillPlayer.value ?? (props.situationEditing ? props.situationSelected : null) ?? plans.at(-1)?.state?.ball_holder ?? lastHolder;
     if (scene.situationMarker) scene.situationMarker.visible = props.situationEditing && scene.situationMarker.visible;
     const timeMs = props.captureMode ? props.captureTimeMs ?? plans.slice(0, -1).reduce((sum, plan) => sum + transitionDurationMs(plan.state, props.duration), 0) + props.captureProgress * transitionDurationMs(plans.at(-1)?.state, props.duration) : visualTimeMs;
     scene.draw(props.captureMode ? props.captureProgress : progress, { grid: showGrid.value, names: showNames.value, jumbotron: showJumbotron.value, activePlayerId: props.situationEditing ? props.situationSelected : props.activePlayerId, origin: props.captureMode ? null : interruptedFrame, timeMs });
@@ -160,12 +173,13 @@ watch(() => props.active, (active) => {
   if (active) { sync(false); progress = 1; scene.resize(); draw(); }
   else cancel();
 }, { flush: 'post' });
-watch([showGrid, showNames, showJumbotron, () => props.activePlayerId, () => props.situationEditing, () => props.situationSelected], draw);
+watch([showGrid, showNames, showJumbotron, showSkillBoard, pinnedSkillPlayer, () => props.activePlayerId, () => props.situationEditing, () => props.situationSelected], draw);
 watch(cameraTool, draw);
 watch(() => props.policyLabels, draw, { flush: 'post' });
+watch(() => props.skillMetadata, draw, { flush: 'post' });
 onMounted(() => {
   try {
-    scene = new CurrentCourtScene(canvas.value, { policyCanvas: policyCanvas.value, onSelect: (id) => emit('select', id), onPlace: (value) => emit('place', value), onError: (error) => { cancel(); emit('error', error); } });
+    scene = new CurrentCourtScene(canvas.value, { policyCanvas: policyCanvas.value, onSelect: selectPlayer, onPlace: (value) => emit('place', value), onError: (error) => { cancel(); emit('error', error); } });
     mounted = true; sync(false);
   } catch (error) { scene?.dispose(); emit('error', error); }
 });
@@ -189,13 +203,14 @@ defineExpose({
 <template>
   <div class="three-court">
     <div class="three-court-viewport">
-      <canvas ref="canvas" class="three-court-canvas" :class="{ 'pan-active': cameraTool === 'pan' }" :aria-label="`3D basketball court. Drag to ${cameraTool}, scroll to zoom. ${situationEditing ? 'Click a player, then an empty hex to place them in either camera mode.' : 'Use Orbit mode to click a player and toggle their policy.'}`" />
+      <canvas ref="canvas" class="three-court-canvas" :class="{ 'pan-active': cameraTool === 'pan' }" :aria-label="`3D basketball court. Drag to ${cameraTool}, scroll to zoom. ${situationEditing ? 'Click a player, then an empty hex to place them.' : 'Click a player to select them.'}`" />
       <canvas ref="policyCanvas" class="three-policy-canvas" :aria-label="policyLabels.length ? policyLabels.map(label => `${label.title}: ${label.rows.map(row => row.text).join(', ')}`).join('; ') : 'Policy labels hidden or unavailable'" />
     </div>
     <div class="three-court-controls" data-capture-hide>
       <label><input v-model="showGrid" type="checkbox" :disabled="captureMode"> Hex grid</label>
       <label><input v-model="showNames" type="checkbox" :disabled="captureMode"> Names</label>
       <label><input v-model="showJumbotron" type="checkbox" :disabled="captureMode"> Jumbotron</label>
+      <label><input v-model="showSkillBoard" type="checkbox" :disabled="captureMode"> Skill board</label>
       <button type="button" :disabled="captureMode" :aria-pressed="cameraTool === 'orbit'" @click="cameraTool = 'orbit'">Orbit</button>
       <button type="button" :disabled="captureMode" :aria-pressed="cameraTool === 'pan'" @click="cameraTool = 'pan'">Pan</button>
       <button type="button" :disabled="captureMode" @click="scene?.resetCamera()">Reset camera</button>

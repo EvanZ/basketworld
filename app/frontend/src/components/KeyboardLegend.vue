@@ -3,7 +3,7 @@ import { computed } from 'vue';
 
 const defaultShortcuts = [
   { key: 'N', label: 'New Game' },
-  { key: 'P', label: 'Start/Stop Self-Play' },
+  { key: 'P', label: 'Play/Pause Self-Play' },
   { key: 'T', label: 'Submit Turn' },
   { key: 'S', label: 'Save Episode' },
   { key: 'Y', label: 'Replay Episode' },
@@ -11,8 +11,8 @@ const defaultShortcuts = [
   { key: 'R', label: 'Reset Stats' },
   { key: 'C', label: 'Copy Stats to Clipboard' },
   { key: '0-9', label: 'Select Player (by ID)' },
-  { key: '←', label: 'Step Back (manual replay)', isArrow: true },
-  { key: '→', label: 'Step Forward (manual replay)', isArrow: true },
+  { key: '←', label: 'Step Back (recording)', isArrow: true },
+  { key: '→', label: 'Step Forward', isArrow: true },
 ];
 
 const props = defineProps({

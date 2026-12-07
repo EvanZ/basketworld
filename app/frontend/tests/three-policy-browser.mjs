@@ -35,10 +35,9 @@ try {
   const body=await page.evaluate(()=>window.threeTest.state().snapshot.physiques[0].body);
   const clickPoint=await overlay.evaluate((canvas,body)=>{
     const labels=canvas._policyLayout,head=labels.find(l=>l.key==='player-0').anchor;
-    const a=labels.find(l=>l.key==='direction-0-1').anchor,b=labels.find(l=>l.key==='direction-0-4').anchor;
-    const ground=a.map((v,i)=>(v+b[i])/2);
-    const fraction=(body.height+.25-body.hipHeight-body.torsoHeight/2)/(body.height+.25-.12);
-    return {x:head[0]+(ground[0]-head[0])*fraction,y:head[1]+(ground[1]-head[1])*fraction};
+    const source=labels.find(l=>l.playerId===0&&l.passStart)?.passStart;
+    const fraction=(body.height+.25-body.hipHeight-body.torsoHeight/2)/(body.height+.25-.8);
+    return {x:head[0]+(source[0]-head[0])*fraction,y:head[1]+(source[1]-head[1])*fraction};
   },body);
   await page.locator('.three-court-canvas').click({position:clickPoint});
   const hiddenPlayer=await page.evaluate(()=>window.threeTest.state().snapshot.policyLabels);

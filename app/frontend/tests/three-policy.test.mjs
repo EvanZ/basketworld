@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-const source = await readFile(new URL('../src/three/policyOverlay.js', import.meta.url), 'utf8');
+const source = (await readFile(new URL('../src/three/policyOverlay.js', import.meta.url), 'utf8'))
+  .replace('../utils/probabilityFormat.mjs', new URL('../src/utils/probabilityFormat.mjs', import.meta.url).href);
 const {buildPolicyLabels,layoutPolicyLabels}=await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const state={positions:[[1,2],[2,3]],ball_holder:0,team_a_ids:[0],team_b_ids:[1]};
 const props=()=>({state,probabilities:{0:Array(14).fill(.1),1:Array(14).fill(.2)},visibleIds:[0,1],makeProbability:.437,names:{0:'Alex Mitchell'},numbers:{0:7}});
@@ -18,6 +19,9 @@ test('3D policies distinguish action probability from conditional shooting perce
   assert.deepEqual(other.rows.map(r=>r.text),['Stay 20.0%']);
   assert.deepEqual(labels.find(l=>l.key==='direction-0-0').direction,[1,0]);
   assert.equal(labels.find(l=>l.key==='direction-0-0').title,'#7 E 10.0%');
+  assert.equal(labels.find(l=>l.key==='direction-0-0').move,true);
+  assert.equal(labels.find(l=>l.key==='direction-0-0').moveProbability,.1);
+  assert.equal(labels.find(l=>l.key==='direction-0-0').percentage,'10.0%');
   assert.deepEqual(labels.find(l=>l.key==='direction-0-5').direction,[0,1]);
 });
 test('visibility, legality, missing data and zero probabilities are respected',()=>{
@@ -50,7 +54,8 @@ test('Situation rebound labels remain visible without policy labels and follow c
   const labels=buildPolicyLabels(input);
   assert.equal(labels.find(l=>l.key==='rebound-0').rows[0].text,'REB 12.0%');
   assert.equal(labels.find(l=>l.key==='rebound-1').rows[0].text,'REB 88.0%');
-  assert.deepEqual(labels.find(l=>l.summary).rows.slice(0,2).map(r=>r.text),['Embers ORB 88.0%','Gold DRB 12.0%']);
+  assert.equal(labels.find(l=>l.summary).title,'');
+  assert.deepEqual(labels.find(l=>l.summary).rows.map(r=>r.text),['Embers ORB 88.0%','Gold DRB 12.0%']);
   assert.equal(labels.find(l=>l.floor).title,'44%');
   assert.ok(!buildPolicyLabels({...input,state}).some(l=>l.rebound||l.summary),'Pending/absent diagnostics clear rebound labels');
   input.state.situation_rebounds={available:false,reason:'Rebounds are disabled'};

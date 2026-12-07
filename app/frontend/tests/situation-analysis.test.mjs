@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const source = await readFile(new URL('../src/utils/situationAnalysis.js', import.meta.url), 'utf8');
+const { analysisContext, actionLabel, sortedActions } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const input = { state: { positions: [[1,2]], shot_clock: 5 }, selected: 0, token: 'x', playerDeterministic: false };
+assert.notEqual(analysisContext(input), analysisContext({...input, playerDeterministic:true}));
+assert.notEqual(analysisContext(input), analysisContext({...input, draft:{shot_clock:4}}));
+assert.equal(analysisContext(input), analysisContext({...input, state:{...input.state, policy_probabilities:{0:[.2]}}}));
+assert.equal(actionLabel(8, {selected_player:0,pass_targets:[[1]],names:{1:'Alex Jones'},numbers:{1:44}}), 'Pass to #44 Jones');
+assert.deepEqual(sortedActions([{action:0,mean:null},{action:1,mean:.5},{action:7,mean:2}], 'mean', true).map(r=>r.action), [7,1,0]);
+console.log('Situation analysis context, labels and sorting passed');

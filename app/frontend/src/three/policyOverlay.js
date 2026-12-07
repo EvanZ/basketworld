@@ -1,4 +1,5 @@
 // Read-only labels shared by the live 3D view and exported frames.
+import { formatPolicyPercent } from '../utils/probabilityFormat.mjs';
 const DIRECTIONS = [['E', 1, 0], ['NE', 1, -1], ['NW', 0, -1], ['W', -1, 0], ['SW', -1, 1], ['SE', 0, 1]];
 const PASS_COLOR = '#ff70ed';
 const SHOOT_COLOR = '#7fffe3';
@@ -38,11 +39,10 @@ export function buildPolicyLabels({ state, probabilities, visibleIds = [], makeP
   if (rebounds) {
     const teamName = team => String(state.league_rosters?.teams?.[team]?.name || (team === 'team_a' ? 'Blue' : 'Red')).trim().split(/\s+/).at(-1);
     const offenseTeam = rebounds.offense_team, defenseTeam = offenseTeam === 'team_a' ? 'team_b' : 'team_a';
-    labels.push({ key: 'rebound-summary', summary: true, title: 'Rebounds · given a miss', color: '#ffffff',
+    labels.push({ key: 'rebound-summary', summary: true, title: '', color: '#ffffff',
       rows: rebounds.available ? [
         { text: `${teamName(offenseTeam)} ORB ${(rebounds.orb_probability * 100).toFixed(1)}%`, color: offenseTeam === 'team_a' ? '#64b6ff' : '#ff8888' },
         { text: `${teamName(defenseTeam)} DRB ${(rebounds.drb_probability * 100).toFixed(1)}%`, color: defenseTeam === 'team_a' ? '#64b6ff' : '#ff8888' },
-        { text: 'Current positions · all landing spots', color: '#c5d2de' },
       ] : [{ text: rebounds.reason, color: '#c5d2de' }], direction: null });
     if (rebounds.available) for (const [id, value] of Object.entries(rebounds.player_probs)) {
       const playerId = Number(id), chance = probability(value);
@@ -67,11 +67,11 @@ export function buildPolicyLabels({ state, probabilities, visibleIds = [], makeP
     const color = blue.has(playerId) ? '#64b6ff' : '#ff8888';
     const rows = [];
     const stay = probability(probs?.[0]);
-    if (stay !== null && allowed(0)) rows.push({ text: `Stay ${(stay * 100).toFixed(1)}%`, color: '#ffffff' });
+    if (stay !== null && allowed(0)) rows.push({ text: `Stay ${formatPolicyPercent(stay)}`, color: '#ffffff' });
     if (Number(state.ball_holder) === Number(playerId) && state.ball_holder !== null && showShotValues) {
       const shoot = probability(probs?.[7]);
       if (shoot !== null && allowed(7)) labels.push({ key: `shoot-${playerId}`, playerId, shoot: true,
-        title: `Shoot ${(shoot * 100).toFixed(1)}%`, color: SHOOT_COLOR,
+        title: `Shoot ${formatPolicyPercent(shoot)}`, color: SHOOT_COLOR,
         rows: [], direction: null });
     }
     if (rows.length) labels.push({ key: `player-${playerId}`, playerId, title: `#${number} ${name}`, color, rows, direction: null });
@@ -79,13 +79,14 @@ export function buildPolicyLabels({ state, probabilities, visibleIds = [], makeP
     DIRECTIONS.forEach(([direction, q, r], i) => {
       const move = probability(probs[i + 1]), pass = probability(probs[i + 8]);
       if (move !== null && allowed(i + 1)) labels.push({ key: `direction-${playerId}-${i}`, playerId,
-        title: `#${number} ${direction} ${(move * 100).toFixed(1)}%`, color, rows: [], direction: [q, r] });
+        title: `#${number} ${direction} ${formatPolicyPercent(move)}`, color, rows: [], direction: [q, r],
+        move: true, moveProbability: move, percentage: formatPolicyPercent(move) });
       if (Number(holder) !== Number(playerId) || holder == null || pass === null || !allowed(i + 8)) return;
       const receiverId = policyPassReceiver(state, playerId, i);
       const receiverName = String(names[receiverId] || '').trim().split(/\s+/).at(-1) || `Player ${receiverId}`;
       labels.push({ key: `pass-${playerId}-${i}`, playerId, receiverId, pass: true,
         title: receiverId === null ? `${direction} · no receiver` : `#${numbers[receiverId] ?? receiverId} ${receiverName}`,
-        color: PASS_COLOR, rows: [{ text: `Pass ${(pass * 100).toFixed(1)}%`, color: '#ffffff' }],
+        color: PASS_COLOR, rows: [{ text: `Pass ${formatPolicyPercent(pass)}`, color: '#ffffff' }],
         direction: receiverId === null ? [q, r] : null });
     });
   }
@@ -133,7 +134,7 @@ export function paintPolicyOverlay(canvas, labels, project, obstacles, pixelRati
     passStart: label.pass && label.receiverId !== null ? project(label, 'source') : null,
     passEnd: label.pass && label.receiverId !== null ? project(label, 'target') : null,
     width: Math.max(72, Math.min(220, Math.max(...[label.title, ...label.rows.map(row => row.text)].map(text => ctx.measureText(text).width)) + 14)),
-    height: 19 + label.rows.length * 15,
+    height: (label.title ? 19 : 6) + label.rows.length * 15,
   })).filter(item => item.anchor && item.anchor.every(Number.isFinite));
   const signature = JSON.stringify([pixelsWide, pixelsHigh, items, obstacles]);
   if (canvas._policySignature === signature) return canvas._policyLayout;
@@ -182,9 +183,9 @@ export function paintPolicyOverlay(canvas, labels, project, obstacles, pixelRati
     ctx.fillStyle = '#10202ff2'; ctx.strokeStyle = item.color; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.roundRect(item.x, item.y, item.width, item.height, 4); ctx.fill(); ctx.stroke();
     ctx.textAlign = 'left'; ctx.textBaseline = 'top'; ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = item.color;
-    ctx.fillText(item.title, item.x + 7, item.y + 4, item.width - 14);
+    if (item.title) ctx.fillText(item.title, item.x + 7, item.y + 4, item.width - 14);
     ctx.font = '600 12px sans-serif';
-    item.rows.forEach((row, i) => { ctx.fillStyle = row.color; ctx.fillText(row.text, item.x + 7, item.y + 18 + i * 15, item.width - 14); });
+    item.rows.forEach((row, i) => { ctx.fillStyle = row.color; ctx.fillText(row.text, item.x + 7, item.y + (item.title ? 18 : 4) + i * 15, item.width - 14); });
   }
   return placed;
 }

@@ -76,6 +76,7 @@ def _integer(value, name, lo, hi):
 
 
 def _apply(runtime, draft):
+    """Validate a draft; return whether edits required resetting transient history."""
     state, jnp = runtime.state, runtime.jnp
     cells = {tuple(map(int, p)) for p in np.asarray(runtime.static.cell_coords)}
     raw = draft.get("positions")
@@ -111,6 +112,22 @@ def _apply(runtime, draft):
     updates = {"positions": [positions], "ball_holder": [holder], "offense_team": [team],
                "shot_clock": [clock], "clearance_achieved": [int(clear)],
                "offense_clearance": [[int(flags[i] and i in offense) if team_clear else 0 for i in range(runtime.n_players)]]}
+    # Compare only editable inputs, before normalization or recomputing derived
+    # clocks. Opening the editor (or undoing all edits) is a read-only inspection.
+    comparison = {k: v for k, v in updates.items() if k != "offense_clearance"}
+    if team_clear:
+        comparison["offense_clearance"] = [[int(flag) for flag in flags]]
+    if runtime.environment_config.episode_end_mode == "game_clock":
+        limit = (runtime.environment_config.overtime_seconds if int(np.asarray(state.overtime_round)[0])
+                 else runtime.environment_config.game_clock_seconds)
+        remaining = _integer(draft.get("game_clock_remaining"), "Game clock (seconds)", 1, int(limit))
+        comparison["game_clock_remaining"] = [remaining]
+        elapsed = int(np.asarray(state.elapsed_game_clock_seconds)[0])
+        period_elapsed = int(np.asarray(state.period_elapsed_game_clock_seconds)[0])
+        updates.update(game_clock_remaining=[remaining], period_elapsed_game_clock_seconds=[limit - remaining],
+                       elapsed_game_clock_seconds=[max(0, elapsed - period_elapsed) + limit - remaining])
+    if all(np.array_equal(getattr(state, name), values) for name, values in comparison.items()):
+        return False
     # Edited geometry starts a new inspection boundary, not a basketball event.
     # Skills, scores and possession totals remain exact; transient causality is cleared.
     for name in ("pressure_exposure", "offense_lane_steps", "defense_lane_steps", "assist_active",
@@ -127,14 +144,6 @@ def _apply(runtime, draft):
         updates[f"{prefix}intent_commitment_remaining"] = (
             getattr(state, f"{prefix}intent_active") * runtime.static.intent_commitment_steps
         )
-    if runtime.environment_config.episode_end_mode == "game_clock":
-        limit = (runtime.environment_config.overtime_seconds if int(np.asarray(state.overtime_round)[0])
-                 else runtime.environment_config.game_clock_seconds)
-        remaining = _integer(draft.get("game_clock_remaining"), "Game clock (seconds)", 1, int(limit))
-        elapsed = int(np.asarray(state.elapsed_game_clock_seconds)[0])
-        period_elapsed = int(np.asarray(state.period_elapsed_game_clock_seconds)[0])
-        updates.update(game_clock_remaining=[remaining], period_elapsed_game_clock_seconds=[limit - remaining],
-                       elapsed_game_clock_seconds=[max(0, elapsed - period_elapsed) + limit - remaining])
     candidate = state._replace(**{k: jnp.asarray(v, dtype=getattr(state, k).dtype) for k, v in updates.items()})
     # Recompute reward potential from the edited state; do not reward the edit.
     phi = runtime.jax.vmap(lambda s: _phi_shot_quality_single(runtime.static, s, jnp))(candidate)
@@ -153,13 +162,16 @@ def _apply(runtime, draft):
     runtime._last_completed_pass_boundary = runtime._last_offensive_rebound_boundary = False
     runtime._last_selector_transition = None
     runtime._sync_environment()
+    runtime._live_history = None
+    return True
 
 
-def situation_command(runtime, game, command, token=None, draft=None):
+def situation_command(runtime, game, command, token=None, draft=None, frame_id=None):
     with runtime._episode_lock:
         situation_status(runtime)
         before = _capture(runtime, game)
         previous_session = copy.copy(getattr(runtime, "_situation", None))
+        previous_history = getattr(runtime, '_live_history', None)
         if command == "preview":
             if not previous_session or token != previous_session["token"] or not previous_session["editing"]:
                 raise ValueError("Open the current situation editor before previewing changes.")
@@ -174,16 +186,29 @@ def situation_command(runtime, game, command, token=None, draft=None):
                 # rotates the session token, or changes the recording/reset point.
                 _restore(runtime, game, before)
                 runtime._situation = previous_session
+                runtime._live_history = previous_history
         try:
-            return _command_locked(runtime, game, command, token, draft)
+            origin = None
+            if frame_id is not None:
+                if command != 'begin' or previous_session:
+                    raise ValueError('Exit the current situation before opening a recorded frame.')
+                from app.backend.live_history import restore_frame
+                origin = {'snapshot': before, 'history': previous_history}
+                restore_frame(runtime, game, frame_id)
+            result = _command_locked(runtime, game, command, token, draft)
+            if origin is not None:
+                runtime._situation['historical_origin'] = origin
+            return result
         except Exception:
             _restore(runtime, game, before)
             runtime._situation = previous_session
+            runtime._live_history = previous_history
             raise
 
 
 def _command_locked(runtime, game, command, token, draft):
     session = getattr(runtime, "_situation", None)
+    history_reset = False
     if command == "begin":
         if int(np.asarray(runtime.state.game_phase)[0]) != GAME_PHASE_LIVE or bool(np.asarray(runtime.state.episode_ended)[0]):
             raise ValueError("Situation editing requires a live possession. Complete the check/inbound or start a new game first.")
@@ -191,7 +216,8 @@ def _command_locked(runtime, game, command, token, draft):
             raise ValueError("A situation draft is already open.")
         before = _capture(runtime, game)
         session = {"signature": _signature(runtime), "editing": True, "token": uuid.uuid4().hex,
-                   "before": before, "baseline": session["baseline"] if session else None}
+                   "before": before, "baseline": session["baseline"] if session else None,
+                   "historical_origin": session.get('historical_origin') if session else None}
         runtime._situation = session
         game.self_play_active = False
     else:
@@ -200,18 +226,19 @@ def _command_locked(runtime, game, command, token, draft):
         if command == "apply":
             if not session["editing"]:
                 raise ValueError("Open the situation editor first.")
-            _apply(runtime, draft or {})
-            game.frames, game.reward_history, game.shot_log, game.phi_log = [], [], [], []
-            game.actions_log, game.episode_states = [], []
-            game.episode_rewards = {"offense": 0.0, "defense": 0.0}
-            game.counterfactual_snapshot = None
-            game.replay_seed = None
-            game.replay_initial_positions = runtime.positions
-            game.replay_ball_holder, game.replay_shot_clock = runtime.ball_holder, runtime.shot_clock
-            game.selector_segment_index, game.selector_last_boundary_reason = 0, None
+            history_reset = _apply(runtime, draft or {})
+            if history_reset:
+                game.frames, game.reward_history, game.shot_log, game.phi_log = [], [], [], []
+                game.actions_log, game.episode_states = [], []
+                game.episode_rewards = {"offense": 0.0, "defense": 0.0}
+                game.counterfactual_snapshot = None
+                game.replay_seed = None
+                game.replay_initial_positions = runtime.positions
+                game.replay_ball_holder, game.replay_shot_clock = runtime.ball_holder, runtime.shot_clock
+                game.selector_segment_index, game.selector_last_boundary_reason = 0, None
+                game.prev_obs = None
             game.env = runtime.environment
             game.obs = runtime.observation_dict(observer_is_offense=runtime.user_team_is_a)
-            game.prev_obs = None
             runtime._capture_turn_start(game)
             session["baseline"] = _capture(runtime, game)
             session["editing"] = False
@@ -226,6 +253,7 @@ def _command_locked(runtime, game, command, token, draft):
             if session["editing"] or session["baseline"] is None:
                 raise ValueError("Apply or cancel the draft before resetting.")
             _restore(runtime, game, session["baseline"], fresh=True)
+            runtime._live_history = None
             game.episode_states, game.actions_log = [], []
         elif command == "exit":
             if session["editing"]:
@@ -234,6 +262,11 @@ def _command_locked(runtime, game, command, token, draft):
         else:
             raise ValueError("Unknown situation command.")
         session["token"] = uuid.uuid4().hex
+    returned_to_recording = bool(session.get('historical_origin') and runtime._situation is None)
+    if returned_to_recording:
+        origin = session['historical_origin']
+        _restore(runtime, game, origin['snapshot'])
+        runtime._live_history = origin['history']
     # Fence earlier requests even if the mode was just exited/cancelled.
     game.replay_session_id = uuid.uuid4().hex
     game.self_play_active = False
@@ -244,6 +277,7 @@ def _command_locked(runtime, game, command, token, draft):
     payload = runtime.get_full_game_state(game, include_policy_probs=True,
                                          include_action_values=True, include_state_values=True)
     payload["replay_session_id"] = game.replay_session_id
-    if command in ("apply", "reset"):
+    if command == "reset" or (command == "apply" and (history_reset or not game.episode_states)):
         game.episode_states = [copy.deepcopy(payload)]
-    return {"status": "success", "state": payload}
+    return {"status": "success", "state": payload, "history_reset": history_reset,
+            "returned_to_recording": returned_to_recording}

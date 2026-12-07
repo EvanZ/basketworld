@@ -945,13 +945,16 @@ class JaxDevRuntime:
 
         return self.jax.tree_util.tree_map(_clone_leaf, value)
 
-    def capture_snapshot(self) -> dict[str, Any]:
+    def capture_snapshot(self, *, lightweight=False) -> dict[str, Any]:
         """Capture the canonical JAX runtime branch for counterfactual restore/replay."""
         opponent_raw = unwrap_inference_model(self.opponent_policy)
+        # JAX arrays are immutable: recording can retain them without device
+        # round-trips. Diagnostic caches are regenerated when inspecting a frame.
+        clone = (lambda value: value) if lightweight else self._clone_jax_tree
         return {
-            "state": self._clone_jax_tree(self.state),
+            "state": clone(self.state),
             "rng_seed": int(self._rng_seed),
-            "rng_key": self._clone_jax_tree(self._rng_key),
+            "rng_key": clone(self._rng_key),
             "raw_model_sample_key": self._clone_jax_tree(
                 getattr(self.raw_model, "_sample_key", None)
             ),
@@ -962,7 +965,7 @@ class JaxDevRuntime:
             ),
             "environment_config": copy.deepcopy(self.environment_config),
             "env_params": copy.deepcopy(self.env_params),
-            "last_step_output": self._clone_jax_tree(self.last_step_output),
+            "last_step_output": clone(self.last_step_output),
             "last_action_results": copy.deepcopy(self.last_action_results),
             "episode_rebounds": copy.deepcopy(self.episode_rebounds),
             "episode_check_stats": copy.deepcopy(self.episode_check_stats),
@@ -971,9 +974,9 @@ class JaxDevRuntime:
             "box_score_unattributed_turnovers": copy.deepcopy(
                 self._box_score_unattributed_turnovers
             ),
-            "last_policy_probs": copy.deepcopy(self._last_policy_probs),
-            "last_attention_payload": copy.deepcopy(self._last_attention_payload),
-            "last_attention_payloads": copy.deepcopy(self._last_attention_payloads),
+            "last_policy_probs": None if lightweight else copy.deepcopy(self._last_policy_probs),
+            "last_attention_payload": None if lightweight else copy.deepcopy(self._last_attention_payload),
+            "last_attention_payloads": None if lightweight else copy.deepcopy(self._last_attention_payloads),
             "last_completed_pass_boundary": bool(self._last_completed_pass_boundary),
             "last_offensive_rebound_boundary": bool(
                 self._last_offensive_rebound_boundary
@@ -1211,6 +1214,7 @@ class JaxDevRuntime:
         template_mirrored: bool | None = None,
     ) -> dict[str, Any]:
         self._situation = None
+        self._live_history = None
         key = self.jax.random.PRNGKey(int(seed or 0)) if seed is not None else self._next_key()
         self.state = reset_batch_minimal(self.static, self.jnp.asarray([key]), self.jax, self.jnp)
         if self.league_roster_updates is not None:
@@ -1752,6 +1756,19 @@ class JaxDevRuntime:
         if requested_replay_session_id is not None and requested_replay_session_id != active_replay_session_id:
             raise ValueError("This self-play step belongs to an earlier episode.")
 
+        from app.backend.live_history import current_frame
+        if current_frame(self, game_state) is None:
+            initial = self.get_full_game_state(game_state, compact=True, include_episode_metadata=True)
+            if active_replay_session_id:
+                initial['replay_session_id'] = active_replay_session_id
+            if game_state.episode_states and game_state.episode_states[-1].get('step_count') == initial.get('step_count'):
+                from app.backend.live_history import record_frame
+                game_state.episode_states[-1] = dict(initial)
+                record_frame(self, game_state, initial)
+                game_state.episode_states[-1]['situation_frame_id'] = initial['situation_frame_id']
+            else:
+                self._append_episode_state(game_state, initial)
+
         fast_mode = bool(getattr(request, "fast_mode", False))
         selector_transition = self._maybe_apply_selector_boundary(game_state)
         player_det = True if request.player_deterministic is None else bool(request.player_deterministic)
@@ -1956,6 +1973,17 @@ class JaxDevRuntime:
             else int(np.random.SeedSequence().entropy % (2**32 - 1))
         )
         template_id = str(getattr(request, "template_id", "") or "").strip()
+        from app.backend.live_history import current_frame
+        frame_id = current_frame(self, game_state)
+        if not template_id and frame_id is not None:
+            game_state.self_play_active = True
+            payload = self.get_full_game_state(game_state, compact=fast_mode,
+                include_policy_probs=not fast_mode, include_state_values=True, include_episode_metadata=fast_mode)
+            payload['situation_frame_id'] = frame_id
+            payload['replay_session_id'] = game_state.replay_session_id
+            return {'status': 'success', 'state': payload, 'resumed': True,
+                    'replay_session_id': game_state.replay_session_id,
+                    'fast_kernel': self.fast_kernel_status() if fast_mode else None}
         if template_id:
             meta = self.reset(
                 seed=seed,
@@ -1985,6 +2013,7 @@ class JaxDevRuntime:
         game_state.reward_history = []
         game_state.episode_rewards = {"offense": 0.0, "defense": 0.0}
         game_state.episode_states = []
+        self._live_history = None
         game_state.phi_log = []
         if not fast_mode:
             game_state.obs = self.observation_dict(observer_is_offense=self.user_team_is_a)
@@ -2583,8 +2612,7 @@ class JaxDevRuntime:
             if team_key is not None:
                 self.episode_check_stats[team_key]["pickups"] += 1
 
-    @staticmethod
-    def _append_episode_state(game_state: Any, state_payload: dict[str, Any]) -> None:
+    def _append_episode_state(self, game_state: Any, state_payload: dict[str, Any]) -> None:
         """Append a self-play state only if it continues the active recording."""
         replay_session_id = getattr(game_state, "replay_session_id", None)
         history = game_state.episode_states
@@ -2609,6 +2637,9 @@ class JaxDevRuntime:
                     if prior_value is not None and next_value is not None and float(next_value) < float(prior_value):
                         raise RuntimeError("Refusing to append a non-monotonic replay state.")
         history.append(dict(state_payload))
+        from app.backend.live_history import record_frame
+        record_frame(self, game_state, state_payload)
+        history[-1]['situation_frame_id'] = state_payload['situation_frame_id']
 
     def _action_results_from_step(
         self,
@@ -3912,6 +3943,7 @@ class JaxDevRuntime:
             "situation": situation_status(self),
             "league_rosters": copy.deepcopy(self.league_roster_identity),
             "fast_mode": True,
+            "step_count": _as_int(_field0(self.state, "step_count")),
             "players_per_side": int(self.environment.players_per_side or 3),
             "players": int(self.environment.players_per_side or 3),
             "positions": positions,
@@ -4302,6 +4334,7 @@ class JaxDevRuntime:
             "situation": situation_status(self),
             "league_rosters": copy.deepcopy(self.league_roster_identity),
             "players_per_side": int(self.environment.players_per_side or 3),
+            "step_count": _as_int(_field0(self.state, "step_count")),
             "players": int(self.environment.players_per_side or 3),
             "positions": positions,
             "ball_holder": ball_holder,

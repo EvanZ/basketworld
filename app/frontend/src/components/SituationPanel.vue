@@ -41,7 +41,7 @@ function clearance(id, value) {
           <button :disabled="busy || !status.can_reset" @click="emit('command', 'reset')">Reset situation</button>
           <button :disabled="busy" @click="emit('command', 'exit')">Exit</button>
           <button :disabled="busy || disabled || playing || state.done" @click="emit('step')">Step</button>
-          <button :disabled="busy || disabled || state.done || (!canPlay && !playing)" :title="canPlay ? '' : 'Enable Player AI to play automatically'" @click="emit(playing ? 'pause' : 'play')">{{ playing ? 'Pause' : 'Play' }}</button>
+          <button :disabled="busy || disabled || state.done || (!canPlay && !playing)" :title="canPlay ? (playing ? 'Pause after any in-progress step; keep the current situation' : 'Play from the current situation') : 'Enable Player AI to play automatically'" @click="emit(playing ? 'pause' : 'play')"><font-awesome-icon :icon="['fas', playing ? 'pause' : 'play']" aria-hidden="true" /> {{ playing ? 'Pause' : 'Play' }}</button>
         </template>
       </template>
       <span v-if="busy">Updating situation…</span>

@@ -1284,6 +1284,16 @@ onBeforeUnmount(() => {
               <small>{{ estimatedRemainingCaption }}</small>
             </article>
             <article class="panel stat"><span>Steps / sec</span><strong>{{ Math.round(selected.worker_status?.metrics?.end_to_end_steps_per_sec || 0).toLocaleString() }}</strong><small>end to end</small></article>
+            <article class="panel stat" title="Share of rollout plus PPO update time spent collecting the rollout during the latest update.">
+              <span>Rollout time</span>
+              <strong>{{ Number.isFinite(Number(selected.worker_status?.metrics?.rollout_time_pct)) ? `${Number(selected.worker_status.metrics.rollout_time_pct).toFixed(1)}%` : '—' }}</strong>
+              <small>{{ Number.isFinite(Number(selected.worker_status?.metrics?.rollout_elapsed_sec)) ? `${Number(selected.worker_status.metrics.rollout_elapsed_sec).toFixed(2)} s per update` : 'latest update' }}</small>
+            </article>
+            <article class="panel stat" title="Share of rollout plus PPO update time spent optimizing the policy during the latest update.">
+              <span>PPO update time</span>
+              <strong>{{ Number.isFinite(Number(selected.worker_status?.metrics?.ppo_update_time_pct)) ? `${Number(selected.worker_status.metrics.ppo_update_time_pct).toFixed(1)}%` : '—' }}</strong>
+              <small>{{ Number.isFinite(Number(selected.worker_status?.metrics?.ppo_update_elapsed_sec)) ? `${Number(selected.worker_status.metrics.ppo_update_elapsed_sec).toFixed(2)} s per update` : 'latest update' }}</small>
+            </article>
             <article class="panel stat">
               <span>MLflow</span>
               <button

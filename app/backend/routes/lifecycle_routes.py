@@ -37,6 +37,7 @@ from app.backend.env_access import env_view
 from app.backend.schemas import (
     ActionRequest,
     SituationRequest,
+    SituationAnalysisRequest,
     InitGameRequest,
     ListPoliciesRequest,
     LoadLeagueRostersRequest,
@@ -1460,7 +1461,43 @@ def edit_situation(request: SituationRequest):
     if runtime is None:
         raise HTTPException(status_code=400, detail="Load a JAX checkpoint first.")
     try:
-        result = situation_command(runtime, game_state, request.command, request.token, request.draft)
+        result = situation_command(runtime, game_state, request.command, request.token, request.draft, request.frame_id)
         return jsonable_encoder(result, custom_encoder={np.ndarray: lambda x: x.tolist(), np.generic: lambda x: x.item()})
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@router.post("/api/situation/analyses")
+def start_situation_analysis(request: SituationAnalysisRequest):
+    from app.backend.situation_analysis import start_analysis
+    runtime = getattr(game_state, "jax_runtime", None)
+    if runtime is None:
+        raise HTTPException(status_code=400, detail="Load a JAX checkpoint first.")
+    try:
+        return start_analysis(runtime, request)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@router.get("/api/situation/analyses")
+def list_situation_analyses():
+    from app.backend.situation_analysis import list_analyses
+    return {"analyses": list_analyses()}
+
+
+@router.get("/api/situation/analyses/{analysis_id}")
+def get_situation_analysis(analysis_id: str):
+    from app.backend.situation_analysis import get_analysis
+    try:
+        return get_analysis(analysis_id)
+    except ValueError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+
+
+@router.post("/api/situation/analyses/{analysis_id}/cancel")
+def cancel_situation_analysis(analysis_id: str):
+    from app.backend.situation_analysis import cancel_analysis
+    try:
+        return cancel_analysis(analysis_id)
+    except ValueError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err

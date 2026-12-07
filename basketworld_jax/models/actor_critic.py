@@ -1109,7 +1109,10 @@ def run_actor_critic(
     controlled_player_ids=None,
     action_order=None,
     generate_deterministic_actions: bool = True,
+    forced_actions=None,
 ):
+    # Counterfactual inference only: -1 means let the policy choose. Apply an
+    # intervention during decoding so later teammates condition on that action.
     if str(spec.team_action_mode) == TEAM_ACTION_MODE_AUTOREGRESSIVE:
         if action_order is None:
             if team_action_order_uses_rng(spec):
@@ -1165,6 +1168,9 @@ def run_actor_critic(
                         axis=-1,
                     ).astype(jnp.int32)
                 player_log_probs = jax.nn.log_softmax(player_logits, axis=-1)
+                if forced_actions is not None:
+                    forced = forced_actions[batch_index, player_index]
+                    chosen_action = jnp.where(forced >= 0, forced, chosen_action)
                 chosen_log_prob = jnp.take_along_axis(
                     player_log_probs,
                     chosen_action[:, None],
@@ -1221,6 +1227,11 @@ def run_actor_critic(
         jax,
         jnp,
     )
+    if forced_actions is not None:
+        sampled_actions = jnp.where(forced_actions >= 0, forced_actions, sampled_actions)
+        mask_out = {**mask_out, "deterministic_actions": jnp.where(
+            forced_actions >= 0, forced_actions, mask_out["deterministic_actions"])}
+        selected_log_probs = jnp.take_along_axis(mask_out["log_probs"], sampled_actions[..., None], axis=-1)[..., 0]
     return {
         **forward_out,
         **mask_out,

@@ -4,6 +4,7 @@ import { teamDisplayNames } from './utils/teamIdentity';
 import GameSetup from './components/GameSetup.vue';
 import GameBoard from './components/GameBoard.vue';
 import SituationPanel from './components/SituationPanel.vue';
+import SituationAnalysis from './components/SituationAnalysis.vue';
 import { editSituation, setSituationToken, waitForGameRequests } from './services/api';
 import PlayerControls from './components/PlayerControls.vue';
 import LiveBoxScore from './components/LiveBoxScore.vue';
@@ -12,7 +13,7 @@ import AssistSankey from './components/AssistSankey.vue';
 import { ref as vueRef } from 'vue';
 import KeyboardLegend from './components/KeyboardLegend.vue';
 import PlayByPlayPanel from './components/PlayByPlayPanel.vue';
-import { buildPlayByPlay } from './utils/playByPlay';
+import { buildPlayByPlay, playByPlayForStep } from './utils/playByPlay';
 import { loadLeagueRosters, initGame, initTemplateSandbox, stepGame, saveEpisode, saveEpisodeFromPngs, startSelfPlay, prepareFastSelfPlay, setMultiPossessionLimit, replayLastEpisode, getPhiParams, setPhiParams, runEvaluation, getEvaluationProgress, getPassStealProbabilities, getStateValues, updatePlayerPosition, setShotClock, resetTurnState, swapPolicies, listPolicies, previewPassSteal, getReboundPreview, applyStartTemplate } from './services/api';
 import { resetStatsStorage } from './services/stats';
 import { startEpisodeExport } from './services/api';
@@ -282,6 +283,7 @@ watch([situationDraftKey, situationBusy], () => {
 const situationActive = computed(() => Boolean(situationSession.value.active));
 const situationPanelState = computed(() => ({ ...gameState.value, situation: situationSession.value }));
 let preSituationView = null;
+let historicalSituationView = null;
 watch(() => gameState.value?.situation, (status, previous) => {
   // Recorded frames describe basketball history, not the current edit session.
   if ((isReplaying.value || isManualStepping.value) && !situationBusy.value) return;
@@ -302,17 +304,28 @@ async function handleSituation(command) {
   if (situationBusy.value) return;
   situationBusy.value = true; situationError.value = '';
   stopSelfPlay();
+  if (command === 'begin' && isReplaying.value && isReplayPaused.value) {
+    cancelReplayAnimation(); isManualStepping.value = true;
+  }
   const requestSession = ++gameSessionId;
   // Prevent earlier asynchronous steps from replacing this boundary in the UI.
   try {
     await waitForGameRequests();
     if (situationPreviewRequest) await situationPreviewRequest.catch(() => {});
     if (requestSession !== gameSessionId) return;
-    if (command === 'begin') preSituationView = { history: [...gameHistory.value], moves: [...moveHistory.value] };
-    const response = await editSituation(command, situationSession.value.token, situationDraft.value);
+    if (command === 'begin') {
+      preSituationView = { history: [...gameHistory.value], moves: [...moveHistory.value] };
+      if (!situationActive.value) historicalSituationView = isManualStepping.value
+        ? { states: [...replayStates.value], index: currentStepIndex.value, live: liveReplay.value, moves: [...moveHistory.value] }
+        : null;
+    }
+    const frameId = command === 'begin' && isManualStepping.value ? gameState.value?.situation_frame_id : null;
+    if (command === 'begin' && isManualStepping.value && !frameId) throw new Error('This replay frame has no full state snapshot. Record new play to analyze earlier steps.');
+    const response = await editSituation(command, situationSession.value.token, situationDraft.value, frameId);
     if (requestSession !== gameSessionId) { setSituationToken(situationSession.value.token); return; }
     situationSession.value = response.state.situation;
     if (command === 'begin') {
+      isManualStepping.value = false;
       gameState.value = response.state;
       situationDraft.value = situationDraftFromState(response.state);
       situationSelected.value = response.state.ball_holder;
@@ -322,7 +335,15 @@ async function handleSituation(command) {
       if (last?.shot_clock !== response.state.shot_clock || last?.game_clock_remaining !== response.state.game_clock_remaining || JSON.stringify(last?.positions) !== JSON.stringify(response.state.positions)) {
         preSituationView.history.push(cloneState(response.state));
       }
-    } else if (command === 'cancel') {
+    } else if (response.returned_to_recording && historicalSituationView) {
+      situationDraft.value = null;
+      replayStates.value = historicalSituationView.states.map(s => ({ ...s, situation: { active: false }, replay_session_id: response.state.replay_session_id }));
+      liveReplay.value = historicalSituationView.live;
+      isManualStepping.value = true; isReplaying.value = false; isReplayPaused.value = false;
+      moveHistory.value = historicalSituationView.moves;
+      applyReplayStateAtIndex(historicalSituationView.index);
+      historicalSituationView = null;
+    } else if (command === 'cancel' || (command === 'apply' && response.history_reset === false)) {
       situationDraft.value = null; gameState.value = response.state;
       if (preSituationView) {
         gameHistory.value = preSituationView.history.map(s => ({ ...s, replay_session_id: response.state.replay_session_id }));
@@ -341,7 +362,7 @@ async function handleSituation(command) {
       moveHistory.value = []; currentSelections.value = null; lastMctsResults.value = null;
       reboundPreview.value = null;
     }
-    syncPolicyProbsFromState(response.state);
+    syncPolicyProbsFromState(gameState.value);
   } catch (err) { situationError.value = err.message; }
   finally { situationBusy.value = false; }
 }
@@ -597,21 +618,25 @@ const reboundPreviewStatusText = computed(() => {
 });
 
 async function refreshReboundPreview() {
-  if (!reboundPreviewEnabled.value || !gameState.value) {
+  // The backend remains at the live edge during playback. Historical
+  // diagnostics are recomputed only after opening that frame as a Situation.
+  if (!reboundPreviewEnabled.value || !gameState.value || gameState.value.fast_mode || isManualStepping.value || isReplaying.value) {
     clearReboundPreview();
     return;
   }
+  const requestedState = gameState.value;
   reboundPreviewLoading.value = true;
   reboundPreviewError.value = null;
   try {
     const params = reboundPreviewParams.value || {};
-    reboundPreview.value = await getReboundPreview({
+    const preview = await getReboundPreview({
       enabled: true,
       target_temperature: Number(params.targetTemperature ?? 1.0),
       target_uniform_mix: Number(params.targetUniformMix ?? 0.0),
       target_distance_weight: Number(params.targetDistanceWeight ?? 1.0),
       winner_temperature: Number(params.winnerTemperature ?? 1.0),
     });
+    if (requestedState === gameState.value && !isManualStepping.value && !isReplaying.value) reboundPreview.value = preview;
   } catch (err) {
     reboundPreview.value = null;
     reboundPreviewError.value = err?.message || 'Failed to compute rebound preview';
@@ -723,6 +748,47 @@ const isReplayPaused = ref(false);
 const replayStates = ref([]);
 const currentStepIndex = ref(0);
 const isManualStepping = ref(false);
+const liveReplay = ref(false), transportBusy = ref(false);
+const transportPlaying = computed(() => isSelfPlaying.value || selfPlayStarting.value || (isReplaying.value && !isReplayPaused.value));
+const canTransportBack = computed(() => (isManualStepping.value || isReplaying.value)
+  ? currentStepIndex.value > 0 : gameHistory.value.length > 1);
+const canTransportForward = computed(() => (isManualStepping.value || isReplaying.value)
+  ? currentStepIndex.value < replayStates.value.length - 1 || (liveReplay.value && !gameState.value?.done)
+  : Boolean(gameState.value && !gameState.value.done));
+const timelineStates = computed(() => (isManualStepping.value || isReplaying.value) ? replayStates.value : gameHistory.value);
+const timelineIndex = computed(() => (isManualStepping.value || isReplaying.value) ? currentStepIndex.value : Math.max(0, timelineStates.value.length - 1));
+const timelineEvents = computed(() => timelineStates.value.flatMap((state, index, states) => {
+  if (!index) return [];
+  const events = playByPlayForStep(state, states[index - 1], playerDisplayNames.value)
+    .filter(e => ['violation', 'turnover', 'steal', 'shot', 'block'].includes(e.kind));
+  return events.length ? [{ index, title: events.map(e => `${e.clock} · ${e.event}`).join('\n'), kind: events[0].kind }] : [];
+}));
+function timelineClock(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) return '—';
+  const s = Math.max(0, Math.floor(Number(seconds)));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+let timelineTarget = null;
+async function scrubTimeline(index) {
+  if (situationActive.value || situationBusy.value || isStepRunning.value) return;
+  timelineTarget = Number(index);
+  if (transportBusy.value) return;
+  transportBusy.value = true;
+  const session = gameSessionId;
+  stopSelfPlay();
+  if (isReplaying.value) { cancelReplayAnimation(); isManualStepping.value = true; }
+  try {
+    await waitForGameRequests();
+    if (session !== gameSessionId) return;
+    if (!isManualStepping.value) await handleManualReplay(false, true);
+    if (session === gameSessionId && timelineTarget !== null) applyReplayStateAtIndex(timelineTarget);
+  } catch (err) { error.value = err.message; }
+  finally { timelineTarget = null; transportBusy.value = false; }
+}
+function jumpToTimelineEvent(index) {
+  if (transportPlaying.value || transportBusy.value || situationActive.value || situationBusy.value || isStepRunning.value) return;
+  void scrubTimeline(index);
+}
 // Force remount of PlayerControls to clear internal state between games
 const controlsKey = ref(0);
 const controlsRef = ref(null);
@@ -923,7 +989,7 @@ const boardShowCoordinates = computed(() => (
 ));
 const boardDisableBackendValueFetches = computed(() => (
   Boolean(situationDraft.value) || situationBusy.value
-  || fastSelfPlayActive.value
+  || fastSelfPlayActive.value || Boolean(gameState.value?.fast_mode)
   || isPlaybookBoardPreviewActive.value
   || isTemplatePlacementMode.value
   || isPassLabPlacementMode.value
@@ -1694,12 +1760,14 @@ watch(gameState, async (newState, oldState) => {
       await refreshReboundPreview();
     }
     // When an episode ends, disable AI mode to allow starting a new game
-    if (newState && newState.done && (!oldState || !oldState.done)) {
+    if (newState && newState.done && (!oldState || !oldState.done) && !isReplaying.value && !isManualStepping.value && !situationActive.value) {
         aiMode.value = true;
         // Allow replay after any completed episode (manual or self-play)
         canReplay.value = true;
         // Automatically load episode for manual stepping (with small delay and error handling)
+        const finishedSession = gameSessionId;
         setTimeout(async () => {
+            if (finishedSession !== gameSessionId || !gameState.value?.done || isReplaying.value || isManualStepping.value || situationActive.value || situationBusy.value) return;
             try {
                 await handleManualReplay();
             } catch (err) {
@@ -1907,8 +1975,8 @@ async function handleTemplateSandboxStarted(setupData = {}) {
   }
 }
 
-async function handleActionsSubmitted(actions) {
-  if (situationDraft.value || situationBusy.value) return;
+async function handleActionsSubmitted(actions, { fastMode = false } = {}) {
+  if (situationDraft.value || situationBusy.value || isManualStepping.value || isReplaying.value) return;
   const situationGameSession = gameSessionId;
   if (!gameState.value) return;
   if (isStepRunning.value) {
@@ -1920,8 +1988,7 @@ async function handleActionsSubmitted(actions) {
     return;
   }
   isStepRunning.value = true;
-  const shouldUseMcts = !!(mctsOptionsForStep.value && mctsOptionsForStep.value.use_mcts);
-  // No loading indicator for steps, feels more responsive
+  const shouldUseMcts = !fastMode && !!(mctsOptionsForStep.value && mctsOptionsForStep.value.use_mcts);
   try {
     if (shouldUseMcts) {
       isMctsStepRunning.value = true;
@@ -1933,16 +2000,20 @@ async function handleActionsSubmitted(actions) {
       backendSelectsJointActions ? {} : actions,
       playerDeterministic.value,
       opponentDeterministic.value,
-      mctsOptionsForStep.value,
+      fastMode ? null : mctsOptionsForStep.value,
+      fastMode,
+      gameState.value.replay_session_id || null,
     );
      if (situationGameSession !== gameSessionId) return;
      if (response.status === 'success') {
-      gameState.value = response.state;
-      gameHistory.value.push(cloneState(response.state));
+      gameState.value = fastMode
+        ? { ...gameState.value, ...response.state, policy_probabilities: null }
+        : response.state;
+      gameHistory.value.push(cloneState(gameState.value));
       lastMctsResults.value = response.mcts || null;
       
         // Update the last move with action results, shot clock, and state values BEFORE action
-        if (moveHistory.value.length > 0) {
+        if (!fastMode && moveHistory.value.length > 0) {
           const lastMove = moveHistory.value[moveHistory.value.length - 1];
           if (response.state.last_action_results) {
             lastMove.actionResults = response.state.last_action_results;
@@ -1995,7 +2066,7 @@ async function handleActionsSubmitted(actions) {
         }
         
         // If game is done, add an END row
-        if (response.state.done && moveHistory.value.length > 0) {
+        if (!fastMode && response.state.done && moveHistory.value.length > 0) {
           const allIds = [...(response.state.offense_ids || []), ...(response.state.defense_ids || [])];
           const endMoves = {};
           allIds.forEach(pid => {
@@ -2011,7 +2082,9 @@ async function handleActionsSubmitted(actions) {
           });
         }
       
-      try { controlsRef.value?.$refs?.phiRef?.refresh?.(); } catch (_) {}
+      if (!fastMode) {
+        try { controlsRef.value?.$refs?.phiRef?.refresh?.(); } catch (_) {}
+      }
     } else {
       throw new Error(response.message || 'Failed to process step.');
     }
@@ -2468,7 +2541,7 @@ const visibleBoardSelectedActions = computed(() => {
 });
 
 // Handler for Self-Play button click
-function handleSelfPlayButton() {
+function handleSelfPlayButton(continueRecording = false) {
   if (situationDraft.value || situationBusy.value) return;
   if (templateSandboxMode.value || (!situationActive.value && (activeControlsTab.value === 'eval' || activeControlsTab.value === 'template'))) {
     console.log('[App] Self-play disabled in sandbox/editing modes');
@@ -2480,8 +2553,9 @@ function handleSelfPlayButton() {
   }
   // Get current selections from PlayerControls. If self-play is configured
   // to reset onto a random template, discard stale actions from the old board.
-  const startTemplateOptions = situationActive.value ? null : getRandomStartTemplateOptionsFromControls();
-  const preselected = startTemplateOptions ? null : (controlsRef.value?.getSelectedActions?.() || null);
+  const resuming = continueRecording === true;
+  const startTemplateOptions = resuming || situationActive.value ? null : getRandomStartTemplateOptionsFromControls();
+  const preselected = resuming || startTemplateOptions ? null : (controlsRef.value?.getSelectedActions?.() || null);
   handleSelfPlay(preselected, startTemplateOptions);
 }
 
@@ -2586,9 +2660,10 @@ async function handleSelfPlay(preselected = null, startTemplateOptions = null) {
       ? { ...(gameState.value || {}), ...res.state }
       : res.state;
     gameState.value = startingState;
-    gameHistory.value = [cloneState(startingState)];
+    if (res.resumed && gameHistory.value.length) gameHistory.value[gameHistory.value.length - 1] = cloneState(startingState);
+    else gameHistory.value = [cloneState(startingState)];
     replaySessionId = res.replay_session_id || res.state?.replay_session_id || null;
-    moveHistory.value = [];
+    if (!res.resumed) moveHistory.value = [];
     currentSelections.value = null;
     if (useFastMode) {
       const status = res.fast_kernel || res.state?.fast_kernel;
@@ -3432,7 +3507,7 @@ function handleEvalRunRequested(payload) {
 }
 
 const liveButtonsDisabled = computed(() =>
-  Boolean(situationDraft.value) || situationBusy.value || templateSandboxMode.value || (!situationActive.value && (activeControlsTab.value === 'eval' || activeControlsTab.value === 'template'))
+  Boolean(situationDraft.value) || situationBusy.value || isManualStepping.value || isReplaying.value || transportBusy.value || templateSandboxMode.value || (!situationActive.value && (activeControlsTab.value === 'eval' || activeControlsTab.value === 'template'))
 );
 
 function animatedFlashKindsForState(state) {
@@ -3873,22 +3948,26 @@ async function waitForCourtAnimation(shouldContinue) {
   }
 }
 
-async function animateReplayStates(states) {
+async function animateReplayStates(states, startIndex = 0, fromCurrentRecording = false) {
   if (!Array.isArray(states) || states.length === 0) {
     throw new Error('Invalid replay state sequence');
   }
 
   const runId = ++replayAnimationRunId;
+  const replayGameSession = gameSessionId;
   replayStates.value = hydrateEpisodeSkillMetadata(states).map(cloneState);
+  liveReplay.value = fromCurrentRecording;
   isReplaying.value = true;
   isReplayPaused.value = false;
   isManualStepping.value = false;
-  gameHistory.value = [];
-  const stepDurationMs = Math.max(200, gifStepDurationMs.value || BASE_STEP_DURATION_MS);
+  gameHistory.value = replayStates.value.slice(0, startIndex).map(cloneState);
+  const stepDurationMs = fromCurrentRecording
+    ? Math.max(0, Number(selfPlayStepIntervalMs.value) || 0)
+    : Math.max(200, gifStepDurationMs.value || BASE_STEP_DURATION_MS);
   let completed = true;
 
   try {
-    for (let idx = 0; idx < replayStates.value.length; idx += 1) {
+    for (let idx = startIndex; idx < replayStates.value.length; idx += 1) {
       if (runId !== replayAnimationRunId) {
         completed = false;
         return;
@@ -3901,6 +3980,11 @@ async function animateReplayStates(states) {
         return;
       }
       await waitForCourtAnimation(() => runId === replayAnimationRunId);
+      // Pause at the final frame must also pause the handoff to live play,
+      // including zero-delay playback or an already-finished 3D animation.
+      while (isReplayPaused.value && runId === replayAnimationRunId) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
     }
   } finally {
     if (runId === replayAnimationRunId) {
@@ -3909,9 +3993,13 @@ async function animateReplayStates(states) {
     }
   }
 
-  if (!completed || runId !== replayAnimationRunId) return;
+  if (!completed || runId !== replayAnimationRunId || replayGameSession !== gameSessionId) return;
   isManualStepping.value = true;
   applyReplayStateAtIndex(replayStates.value.length - 1);
+  if (fromCurrentRecording && !gameState.value?.done) {
+    isManualStepping.value = false;
+    handleSelfPlayButton(true);
+  }
 }
 
 async function handleCounterfactualReplayLoaded(payload) {
@@ -3923,11 +4011,14 @@ async function handleCounterfactualReplayLoaded(payload) {
 }
 
 async function handleManualReplay(showAlert = false, keepCurrentView = true) {
+  const replayGameSession = gameSessionId;
   try {
     const res = await replayLastEpisode();
+    if (replayGameSession !== gameSessionId) return;
     if (res.status === 'success' && Array.isArray(res.states) && res.states.length > 0) {
       // Store states for manual stepping
       replayStates.value = hydrateEpisodeSkillMetadata(res.states).map(cloneState);
+      liveReplay.value = Boolean(replayStates.value.at(-1)?.situation_frame_id);
       resetGifFrameRange(replayStates.value.length);
       isManualStepping.value = true;
       isReplayPaused.value = false;
@@ -3955,18 +4046,62 @@ async function handleManualReplay(showAlert = false, keepCurrentView = true) {
   }
 }
 
-function stepForward() {
-  if (!isManualStepping.value || replayStates.value.length === 0) return;
-  if (currentStepIndex.value < replayStates.value.length - 1) {
+async function stepForward() {
+  if (transportBusy.value || situationDraft.value || situationBusy.value || isStepRunning.value) return;
+  if (isLoading.value || isBallHolderUpdating.value || isPolicySwapping.value || isEvaluating.value || templateSandboxMode.value) return;
+  if (!isManualStepping.value && !isReplaying.value && liveButtonsDisabled.value) return;
+  stopSelfPlay();
+  if (isReplaying.value) { cancelReplayAnimation(); isManualStepping.value = true; }
+  if (isManualStepping.value && currentStepIndex.value < replayStates.value.length - 1) {
     applyReplayStateAtIndex(currentStepIndex.value + 1);
+    return;
   }
+  if (isManualStepping.value && !liveReplay.value) return;
+  if (gameState.value?.done) return;
+  transportBusy.value = true;
+  const stepGameSession = gameSessionId;
+  try {
+    await waitForGameRequests();
+    if (stepGameSession !== gameSessionId) return;
+    isManualStepping.value = false;
+    await handleActionsSubmitted({}, { fastMode: fastSelfPlayMode.value && !situationActive.value });
+  } finally { transportBusy.value = false; }
 }
 
-function stepBackward() {
-  if (!isManualStepping.value || replayStates.value.length === 0) return;
-  if (currentStepIndex.value > 0) {
-    applyReplayStateAtIndex(currentStepIndex.value - 1);
+async function stepBackward() {
+  if (transportBusy.value || situationActive.value || situationBusy.value || isStepRunning.value) return;
+  if (isLoading.value || isBallHolderUpdating.value || isPolicySwapping.value || isEvaluating.value || templateSandboxMode.value) return;
+  transportBusy.value = true;
+  const stepGameSession = gameSessionId;
+  stopSelfPlay();
+  if (isReplaying.value) { cancelReplayAnimation(); isManualStepping.value = true; }
+  try {
+    await waitForGameRequests();
+    if (stepGameSession !== gameSessionId) return;
+    if (!isManualStepping.value) await handleManualReplay(false, true);
+    if (stepGameSession !== gameSessionId) return;
+    if (currentStepIndex.value > 0) applyReplayStateAtIndex(currentStepIndex.value - 1);
+  } catch (err) { error.value = err.message; }
+  finally { transportBusy.value = false; }
+}
+
+async function togglePlayback() {
+  if (transportBusy.value || situationDraft.value || situationBusy.value) return;
+  if (isReplaying.value) { toggleReplayPause(); return; }
+  if (isSelfPlaying.value || selfPlayStarting.value) { stopSelfPlay(); return; }
+  if (isManualStepping.value) {
+    if (currentStepIndex.value < replayStates.value.length - 1 || !liveReplay.value || gameState.value?.done) {
+      const nextIndex = currentStepIndex.value < replayStates.value.length - 1 ? currentStepIndex.value + 1 : 0;
+      await animateReplayStates(replayStates.value, nextIndex, liveReplay.value);
+      return;
+    }
+    // Only the recorded live edge may resume simulation. Earlier frames replay
+    // their saved outcomes unless explicitly opened as a Situation branch.
+    isManualStepping.value = false;
+    handleSelfPlayButton(true);
+    return;
   }
+  handleSelfPlayButton();
 }
 
 function rewindReplay() {
@@ -4263,12 +4398,7 @@ function onKeydown(e) {
     // New Game
     handlePlayAgain();
   } else if (key === 'p') {
-    // Toggle Self-Play
-    if (isSelfPlaying.value || selfPlayStarting.value) {
-      stopSelfPlay();
-    } else if (gameState.value && !gameState.value.done) {
-      handleSelfPlayButton();
-    }
+    void togglePlayback();
   } else if (key === 's') {
     // Save Episode
     if (gameState.value?.done) handleSaveEpisode();
@@ -4286,11 +4416,9 @@ function onKeydown(e) {
     if (isStepRunning.value || isBallHolderUpdating.value) return;
     try { controlsRef.value?.submitActions?.(); } catch (_) {}
   } else if (key === 'arrowright') {
-    // Step forward in manual replay
-    if (isManualStepping.value) stepForward();
+    void stepForward();
   } else if (key === 'arrowleft') {
-    // Step backward in manual replay
-    if (isManualStepping.value) stepBackward();
+    void stepBackward();
   } else if (key === 'x') {
     // Reset Positions
     try { handleResetPositions(); } catch (_) {}
@@ -4468,6 +4596,7 @@ onBeforeUnmount(() => {
           ref="gameBoardRef"
           :allow3d="true"
           :animation-paused="isReplayPaused || !!situationDraft || situationBusy"
+          :playback-running="transportPlaying || isStepRunning"
           :animation-duration="isSelfPlaying ? Math.max(120, Number(selfPlayStepIntervalMs) || 0) : moveTransitionMs"
           :capture-progress="threeProgressForCapture"
           :capture-time-ms="threeTimeForCapture"
@@ -4538,11 +4667,16 @@ onBeforeUnmount(() => {
               :selected="situationSelected" :names="playerDisplayNames" :numbers="playerJerseyNumbers"
               :playing="isSelfPlaying || selfPlayStarting"
               :can-play="aiMode"
-              :disabled="isLoading || isStepRunning || isBallHolderUpdating || isReplaying || isManualStepping || isEvaluating || isPolicySwapping || templateSandboxMode || disableTransitionsForCapture"
+              :disabled="isLoading || isStepRunning || isBallHolderUpdating || (isReplaying && !isReplayPaused) || ((isManualStepping || isReplaying) && !gameState.situation_frame_id) || transportBusy || isEvaluating || isPolicySwapping || templateSandboxMode || disableTransitionsForCapture"
               @select="situationSelected = $event" @command="handleSituation"
               @step="handleActionsSubmitted({})" @play="handleSelfPlayButton" @pause="stopSelfPlay" />
           </template>
         </GameBoard>
+        <SituationAnalysis :state="gameState" :draft="situationDraft" :selected="situationSelected"
+          :token="situationSession.token" :active="situationActive"
+          :names="playerDisplayNames" :numbers="playerJerseyNumbers"
+          :player-deterministic="playerDeterministic" :opponent-deterministic="opponentDeterministic"
+          :disabled="situationBusy || situationUpdating || isStepRunning || isSelfPlaying || selfPlayStarting || isLoading || isPolicySwapping" />
         <AssistSankey
           v-if="!isBoardEditingMode && hasAssistSankeyData && !isPlaybookBoardPreviewActive"
           :links="assistSankeyLinks"
@@ -4627,19 +4761,27 @@ onBeforeUnmount(() => {
             {{ gameState.done ? 'Game Over' : 'Submit Turn' }}
           </button>
           
-          <button 
-            @click="(isSelfPlaying || selfPlayStarting) ? stopSelfPlay() : handleSelfPlayButton()"
+          <button class="action-button transport-step" @click="stepBackward"
+            :disabled="transportBusy || situationActive || situationBusy || isStepRunning || !canTransportBack"
+            title="Step backward to the start of the previous recorded step (←)" aria-label="Step backward">
+            <font-awesome-icon :icon="['fas', 'backward-step']" aria-hidden="true" />
+          </button>
+          <button
+            @click="togglePlayback"
             class="action-button self-play-button"
-            :disabled="!isSelfPlaying && !selfPlayStarting && (!aiMode || gameState.done || liveButtonsDisabled || (fastSelfPlayMode && fastSelfPlayWarming))"
-            :title="(isSelfPlaying || selfPlayStarting)
-              ? 'Stop the current self-play episode'
-              : ((fastSelfPlayMode && fastSelfPlayWarming)
-                ? 'Wait for the current Fast Mode warmup to finish'
-                : 'Run the current game with policy actions')"
+            :disabled="transportBusy || !!situationDraft || situationBusy || (!transportPlaying && !isManualStepping && !isReplaying && (!aiMode || gameState.done || liveButtonsDisabled || (fastSelfPlayMode && fastSelfPlayWarming)))"
+            :title="transportPlaying ? 'Pause playback (P)' : (isManualStepping || isReplaying) ? 'Play recorded outcomes; at the live edge, continue self-play (P)' : 'Play the current game with policy actions (P)'"
+            :aria-label="transportPlaying ? 'Pause playback' : 'Play playback'"
           >
-            {{ (isSelfPlaying || selfPlayStarting)
-              ? 'Stop Self-Play'
-              : ((fastSelfPlayMode && fastSelfPlayWarming) ? 'Warming…' : 'Self-Play') }}
+            <font-awesome-icon :icon="['fas', transportPlaying ? 'pause' : 'play']" aria-hidden="true" class="self-play-icon" />
+            {{ transportPlaying
+              ? 'Pause'
+              : (transportBusy && isStepRunning ? 'Stepping…' : ((!isManualStepping && !isReplaying && fastSelfPlayMode && fastSelfPlayWarming) ? 'Warming…' : 'Play')) }}
+          </button>
+          <button class="action-button transport-step" @click="stepForward"
+            :disabled="transportBusy || !!situationDraft || situationBusy || isStepRunning || transportPlaying || !canTransportForward"
+            title="Step forward through the recording, or run one policy step at the live edge (→)" aria-label="Step forward">
+            <font-awesome-icon :icon="['fas', 'forward-step']" aria-hidden="true" />
           </button>
           
           <button 
@@ -4659,6 +4801,19 @@ onBeforeUnmount(() => {
           >
             New Game
           </button>
+        </div>
+        <div v-if="timelineStates.length" class="playback-timeline">
+          <div class="timeline-caption">
+            <span>Step {{ timelineIndex }} / {{ timelineStates.length - 1 }} · Game {{ timelineClock(gameState.game_clock_remaining) }} · Shot {{ gameState.shot_clock ?? '—' }}s</span>
+            <button type="button" @click="scrubTimeline(timelineStates.length - 1)" :disabled="situationActive || situationBusy || isStepRunning || transportBusy || timelineIndex === timelineStates.length - 1">Jump to live</button>
+          </div>
+          <div class="timeline-track">
+            <div class="timeline-markers">
+              <button v-for="event in timelineEvents" :key="event.index" type="button" class="timeline-marker" :class="event.kind" :style="{ left: `${100 * event.index / Math.max(1, timelineStates.length - 1)}%` }" :title="event.title" :aria-label="`Go to step ${event.index}: ${event.title}`" :disabled="transportPlaying || transportBusy || situationActive || situationBusy || isStepRunning" @click="jumpToTimelineEvent(event.index)"></button>
+            </div>
+            <input type="range" min="0" :max="Math.max(0, timelineStates.length - 1)" step="1" :value="timelineIndex" :disabled="situationActive || situationBusy || isStepRunning || timelineStates.length < 2" @input="scrubTimeline($event.target.value)" aria-label="Recorded game timeline" />
+          </div>
+          <small>{{ liveReplay || (!isManualStepping && !isReplaying) ? 'LIVE' : 'Recording end' }} · Markers: shot attempts, turnovers and violations</small>
         </div>
         <div class="self-play-speed-row">
           <label
@@ -4864,26 +5019,6 @@ onBeforeUnmount(() => {
           <button @click="rewindReplay" class="replay-button" :disabled="replayStates.length === 0 || !!situationDraft || situationBusy" title="Rewind to first step">
             <font-awesome-icon :icon="['fas', 'backward-step']" />
           </button>
-          <button
-            v-if="isReplaying"
-            @click="toggleReplayPause"
-            class="replay-button"
-            :title="isReplayPaused ? 'Resume replay' : 'Pause replay'"
-          >
-            <font-awesome-icon :icon="['fas', isReplayPaused ? 'play' : 'pause']" />
-          </button>
-          
-          <div class="step-controls-inline">
-            <button @click="stepBackward" class="step-button" :disabled="isReplaying || currentStepIndex === 0" title="Step back (← arrow)">
-              <font-awesome-icon :icon="['fas', 'chevron-left']" />
-            </button>
-            <span class="step-indicator">
-              {{ currentStepIndex + 1 }} / {{ replayStates.length }}
-            </span>
-            <button @click="stepForward" class="step-button" :disabled="isReplaying || currentStepIndex === replayStates.length - 1" title="Step forward (→ arrow)">
-              <font-awesome-icon :icon="['fas', 'chevron-right']" />
-            </button>
-          </div>
         </div>
 
         <KeyboardLegend />
@@ -5159,6 +5294,7 @@ main {
 
 .action-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.6rem;
   justify-content: center;
 }
@@ -5480,6 +5616,21 @@ main {
   font-size: 1rem;
   transition: border 0.15s ease, color 0.15s ease;
 }
+
+.self-play-icon { margin-right: 0.5em; }
+.action-button.transport-step { flex: 0 0 48px; }
+.playback-timeline { max-width: 760px; margin: 0.7rem auto; color: var(--app-text); font-size: 12px; }
+.timeline-caption { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.timeline-track { position: relative; padding-top: 9px; }
+.timeline-track input { width: 100%; margin: 0; }
+.timeline-markers { position: absolute; left: 8px; right: 8px; top: 2px; height: 10px; z-index: 1; pointer-events: none; }
+.timeline-marker { position: absolute; width: 9px; height: 10px; padding: 0; border: 0; transform: translateX(-50%); background: #db8a00; border-radius: 2px; pointer-events: auto; cursor: pointer; }
+.timeline-marker:disabled { cursor: default; }
+.timeline-marker:focus-visible { outline: 2px solid var(--app-text); outline-offset: 2px; }
+.timeline-marker.shot { background: #278a47; }
+.timeline-marker.block { background: #278a47; }
+.timeline-marker.violation { background: #c33434; }
+.playback-timeline small { display: block; text-align: right; }
 
 .action-button:hover:not(:disabled),
 .save-episode-button:hover,

@@ -9,6 +9,8 @@ import { createBasketNet, updateBasketNet } from './basketNet.js';
 import { bodyGeometry, BODY_GEOMETRY_VERSION, WAIST_PROFILE } from './bodyGeometry.js';
 import { createHand, poseHand, orientHand } from './handRig.js';
 import { createBasketball, BASKETBALL_APPEARANCE_VERSION } from './basketball.js';
+import logoUrl from '../assets/basketworld-logo.jpg';
+import { createSkillBoard, updateSkillBoard } from './skillBoard.js';
 
 const v3 = (p) => new THREE.Vector3(...p);
 const FLOOR_FG_STYLE = { fill: '#ffffff', stroke: '#000000', lineWidth: 5, font: 'bold 144px sans-serif' };
@@ -79,12 +81,19 @@ export class CourtScene {
       this.downPoint = [event.clientX, event.clientY]; this.pointerDragged = false;
     });
     canvas.addEventListener('pointerup', this.up = (event) => {
-      if (!this.controls.enabled || (this.cameraTool === 'pan' && !this.situationEditing) || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (!this.controls.enabled || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
       if (!this.downPoint || this.pointerDragged || Math.hypot(event.clientX - this.downPoint[0], event.clientY - this.downPoint[1]) > 5) return;
       const rect = canvas.getBoundingClientRect();
       this.pointer.set(2 * (event.clientX - rect.left) / rect.width - 1, 1 - 2 * (event.clientY - rect.top) / rect.height);
       this.raycaster.setFromCamera(this.pointer, this.camera);
       const hit = this.raycaster.intersectObjects(this.avatars.children, true).find((item) => !item.object.isSprite);
+      const boardHit = this.skillBoard?.mesh.visible
+        ? this.raycaster.intersectObjects([this.skillBoard.mesh, this.skillBoard.roll], true)[0] : null;
+      // The transparent board can project behind a player. Pick whichever
+      // surface the pointer ray reaches first, rather than stealing the click.
+      if (boardHit && (!hit || boardHit.distance < hit.distance)) {
+        this.toggleSkillBoardRoll(); return;
+      }
       if (hit) { let node = hit.object; while (node && node.userData.playerId === undefined) node = node.parent; if (node) onSelect?.(node.userData.playerId); }
       else if (this.situationEditing) { const placement = this.pickSituationHex(); if (placement) onPlace?.(placement); }
     });
@@ -205,7 +214,8 @@ export class CourtScene {
     this.playerNames = names;
     this.physiques = physiques;
     const state = plan.state;
-    const layoutKey = JSON.stringify(['swish-net-v2', state.court_width, state.court_height, state.basket_position, state.three_point_distance, state.three_point_short_distance]);
+    const layoutKey = JSON.stringify(['court-skill-board-v14', state.court_width, state.court_height, state.basket_position, state.three_point_distance, state.three_point_short_distance]);
+    this.playerNumbers = numbers;
     if (layoutKey !== this.layoutKey) { this.layoutKey = layoutKey; this.createCourt(state); }
     const teamA = new Set(state.playable_user_ids || state.user_player_ids || state.team_a_ids || state.offense_ids || []);
     const locations = plan.end.map((_, id) => {
@@ -237,6 +247,7 @@ export class CourtScene {
   }
   createCourt(state) {
     this.clearGroup(this.court);
+    this.lastSkillBoardPlayer = null;
     this.hoopClock = null;
     const cells = courtCells(state);
     const minX = Math.min(...cells.map((h) => h.position[0])) - HEX_RADIUS * 0.9;
@@ -246,6 +257,10 @@ export class CourtScene {
     const width = maxX - minX, depth = maxZ - minZ;
     this.center = [(minX + maxX) / 2, 0, (minZ + maxZ) / 2]; this.span = Math.max(width, depth);
     this.bounds = { minX, maxX, minZ, maxZ };
+    this.skillBoard = createSkillBoard(minX - .25, axial(state.basket_position || [0, 0])[2] + 2.3);
+    this.skillBoard.mesh.rotation.y = Math.PI / 2;
+    this.skillBoard.roll.rotation.y = Math.PI / 2;
+    this.court.add(this.skillBoard.mesh, this.skillBoard.roll);
     this.sun.position.set(this.center[0] + 7, 16, this.center[2] + 7);
     this.sun.target.position.set(...this.center);
     Object.assign(this.sun.shadow.camera, { left: -this.span, right: this.span, top: this.span, bottom: -this.span, far: 60 });
@@ -267,8 +282,44 @@ export class CourtScene {
     this.mesh('box', this.mat('#142b35'), this.court, [this.center[0], -.20, this.center[2]], [width + .4, .32, depth + .4]);
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(width, depth), this.litMaterial({ map: texture, roughness: .56 }));
     floor.rotation.x = -Math.PI / 2; floor.position.set(...this.center); floor.receiveShadow = true; this.court.add(floor);
-    this.line([[minX, .03, minZ], [maxX, .03, minZ], [maxX, .03, maxZ], [minX, .03, maxZ], [minX, .03, minZ]], this.court);
+    // Paint the logo onto the hardwood, removing only the dark background
+    // connected to the image edge so the black outlines inside it remain.
+    const logoCanvas = document.createElement('canvas'); logoCanvas.width = logoCanvas.height = 512;
+    const logoTexture = new THREE.CanvasTexture(logoCanvas); logoTexture.colorSpace = THREE.SRGBColorSpace;
+    logoTexture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     const hoop = axial(state.basket_position || [0, 0]);
+    // The ball spans approximately 67% of the source image; fit its diameter
+    // to the free-throw circle while retaining the surrounding lettering.
+    const logoSize = 1.7 / (860 / 1280);
+    const logo = new THREE.Mesh(new THREE.PlaneGeometry(logoSize, logoSize),
+      new THREE.MeshBasicMaterial({ map: logoTexture, transparent: true, opacity: .4, depthWrite: false, toneMapped: false }));
+    logo.rotation.x = -Math.PI / 2;
+    logo.rotateZ(Math.PI / 2);
+    logo.position.set(hoop[0] + 2.7, .033, hoop[2]);
+    this.court.add(logo);
+    const image = new Image();
+    image.onload = () => {
+      if (this.disposed || !logo.parent) return;
+      const c = logoCanvas.getContext('2d'); c.drawImage(image, 0, 0, 512, 512);
+      const pixels = c.getImageData(0, 0, 512, 512), data = pixels.data;
+      const visited = new Uint8Array(512 * 512), queue = new Int32Array(512 * 512);
+      let head = 0, tail = 0;
+      const enqueue = i => {
+        if (visited[i]) return;
+        visited[i] = 1;
+        const p = i * 4;
+        if (Math.max(data[p], data[p + 1], data[p + 2]) < 35) queue[tail++] = i;
+      };
+      for (let i = 0; i < 512; i++) { enqueue(i); enqueue(511 * 512 + i); enqueue(i * 512); enqueue(i * 512 + 511); }
+      while (head < tail) {
+        const i = queue[head++]; data[i * 4 + 3] = 0;
+        if (i % 512) enqueue(i - 1); if (i % 512 < 511) enqueue(i + 1);
+        if (i >= 512) enqueue(i - 512); if (i < 511 * 512) enqueue(i + 512);
+      }
+      c.putImageData(pixels, 0, 0); logoTexture.needsUpdate = true; this.render();
+    };
+    image.src = logoUrl;
+    this.line([[minX, .03, minZ], [maxX, .03, minZ], [maxX, .03, maxZ], [minX, .03, maxZ], [minX, .03, minZ]], this.court);
     // BasketWorld's half court opens along +q/+x, just like the 2D board.
     const laneWidth = HEX_RADIUS * 4;
     this.mesh('box', this.mat('#216263'), this.court, [hoop[0] + 1.35, .022, hoop[2]], [2.7, .012, laneWidth]);
@@ -388,6 +439,28 @@ export class CourtScene {
       paintBasketClock(panel.material.map.image,values);panel.material.map.needsUpdate=true;
     }
     this.hoopClock.key=key;this.hoopClock.values=values;
+  }
+  toggleSkillBoardRoll() {
+    const board = this.skillBoard;
+    if (!board) return;
+    board.target = board.target === 1 ? 0 : 1;
+    if (board.animating) return;
+    board.animating = true;
+    let previous = null;
+    const animate = time => {
+      if (this.disposed || !board.mesh.parent) { board.animating = false; return; }
+      const delta = previous === null ? 0 : Math.min(100, time - previous) / 400;
+      previous = time;
+      board.openness = board.target > board.openness ? Math.min(board.target, board.openness + delta) : Math.max(board.target, board.openness - delta);
+      const height = Math.max(.001, board.openness) * board.height;
+      board.mesh.scale.y = height / board.height;
+      board.mesh.position.y = board.baseY + height / 2;
+      board.roll.position.y = board.baseY + height + .03;
+      this.render();
+      if (board.openness !== board.target) requestAnimationFrame(animate);
+      else board.animating = false;
+    };
+    requestAnimationFrame(animate);
   }
   createPlayer(id, team, name, number, location = '', physique = {}, official = false) {
     const root = new THREE.Group(); root.userData.playerId = id; this.avatars.add(root);
@@ -546,6 +619,16 @@ export class CourtScene {
       this.scene.add(this.ball); this.clearGroup(retired);
     }
     this.updateBasketClock();
+    if (this.skillBoard) {
+      this.skillBoard.mesh.visible = this.skillBoardVisible !== false;
+      this.skillBoard.roll.visible = this.skillBoardVisible !== false;
+      // A renderer can be hot-reloaded into an already-mounted component that
+      // does not yet supply the new selection prop. Always fall back to the
+      // actual holder, and keep the last player visible during a check/inbound.
+      const candidate = this.skillBoardPlayer ?? this.plan.state.ball_holder;
+      if (Number.isInteger(candidate) && candidate >= 0 && candidate < this.plan.state.positions.length) this.lastSkillBoardPlayer = candidate;
+      updateSkillBoard(this.skillBoard, { ...this.plan.state, ...this.skillBoardMetadata }, this.lastSkillBoardPlayer, this.playerNames, this.playerNumbers);
+    }
     this.updateBackboardEstimate();
     this.showJumbotron = jumbotron;
     if (this.jumbotron) updateJumbotron(this.jumbotron, this.plan.state, this.playerNames);
@@ -684,8 +767,54 @@ export class CourtScene {
     Object.assign(this.camera, { left: -half * aspect, right: half * aspect, top: half, bottom: -half });
     this.renderer.setSize(rect.width, rect.height, false); this.camera.updateProjectionMatrix(); this.render();
   }
+  updateMoveArrows() {
+    // Lazy initialization also supports updating an already-mounted court.
+    this.moveArrows ??= new Map();
+    for (const mesh of this.moveArrows.values()) mesh.visible = false;
+    if (!this.frame) return;
+    for (const label of this.policyLabels.filter(label => label.move)) {
+      const pose = this.frame.poses[label.playerId];
+      if (!pose) continue;
+      let mesh = this.moveArrows.get(label.key);
+      if (!mesh) {
+        const canvas = document.createElement('canvas'); canvas.width = 512; canvas.height = 256;
+        const texture = new THREE.CanvasTexture(canvas); texture.colorSpace = THREE.SRGBColorSpace;
+        texture.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+        mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({
+          map: texture, transparent: true, depthWrite: false, toneMapped: false,
+        }));
+        this.moveArrows.set(label.key, mesh); this.scene.add(mesh);
+      }
+      const [dx, , dz] = axial(label.direction), distance = Math.hypot(dx, dz);
+      // Leave the location ring visible; the tip reaches into the neighbor tile.
+      const start = .34, end = distance * .97, center = (start + end) / 2;
+      mesh.position.set(pose.position[0] + dx / distance * center, .061,
+        pose.position[2] + dz / distance * center);
+      mesh.rotation.set(-Math.PI / 2, 0, -Math.atan2(dz, dx));
+      mesh.scale.set(end - start, .39, 1); mesh.visible = true;
+      // Rotate only the lettering when an arrow points screen-left. The arrow
+      // itself always points toward the legal neighboring move cell.
+      const flip = dx * this.camera.matrixWorld.elements[0] + dz * this.camera.matrixWorld.elements[2] < 0;
+      const probability = Math.max(0, Math.min(1, label.moveProbability ?? 0));
+      const key = `probability-color-v1:${probability}:${label.percentage}:${flip}`;
+      if (mesh.userData.paintKey === key) continue;
+      const texture = mesh.material.map, ctx = texture.image.getContext('2d');
+      ctx.clearRect(0, 0, 512, 256);
+      ctx.beginPath(); ctx.moveTo(12, 64); ctx.lineTo(322, 64); ctx.lineTo(322, 14);
+      ctx.lineTo(498, 128); ctx.lineTo(322, 242); ctx.lineTo(322, 192); ctx.lineTo(12, 192); ctx.closePath();
+      // Use the absolute probability, so colors remain comparable across players.
+      ctx.fillStyle = new THREE.Color('#65776b').lerp(new THREE.Color('#27ed55'), probability).getStyle();
+      ctx.strokeStyle = '#13202c'; ctx.lineWidth = 10; ctx.lineJoin = 'round'; ctx.fill(); ctx.stroke();
+      ctx.save(); ctx.translate(180, 128); if (flip) ctx.rotate(Math.PI);
+      ctx.font = 'bold 104px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#000000'; ctx.lineWidth = 10;
+      ctx.strokeText(label.percentage, 0, 3, 288); ctx.fillText(label.percentage, 0, 3, 288); ctx.restore();
+      texture.needsUpdate = true; mesh.userData.paintKey = key;
+    }
+  }
   render() {
     if (this.disposed) return;
+    this.updateMoveArrows();
     // A suspended screen would cover players in a top-down view. Hide it
     // automatically there; the user's toggle remains selected when orbiting back.
     if (this.jumbotron) this.jumbotron.group.visible = this.showJumbotron !== false && this.controls.getPolarAngle() > .25;
@@ -727,7 +856,17 @@ export class CourtScene {
           width: Math.max(...xs) - Math.min(...xs) + 10, height: Math.max(...ys) - Math.min(...ys) + 10 });
       }
     }
-    paintPolicyOverlay(this.policyCanvas, this.policyLabels.filter(label => !label.floor), (label, endpoint) => {
+    // Policy badges must not cover the percentages printed on the move arrows.
+    for (const mesh of this.moveArrows.values()) {
+      if (!mesh.visible) continue;
+      const corners = [[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]]
+        .map(([x, y]) => project(mesh.localToWorld(new THREE.Vector3(x, y, 0))));
+      if (!corners.every(Boolean)) continue;
+      const xs = corners.map(point => point[0]), ys = corners.map(point => point[1]);
+      obstacles.push({ x: Math.min(...xs), y: Math.min(...ys),
+        width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) });
+    }
+    paintPolicyOverlay(this.policyCanvas, this.policyLabels.filter(label => !label.floor && !label.move), (label, endpoint) => {
       const pose = this.frame.poses[label.playerId], p = this.players[label.playerId];
       if (!pose || !p) return null;
       const point = v3(pose.position);

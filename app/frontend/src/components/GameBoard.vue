@@ -26,6 +26,7 @@ const threeError = ref('');
 const props = defineProps({
   allow3d: { type: Boolean, default: false },
   situationEditing: Boolean, situationSelected: { type: Number, default: null },
+  playbackRunning: Boolean,
   animationPaused: { type: Boolean, default: false },
   animationDuration: { type: Number, default: 900 },
   captureProgress: { type: Number, default: 1 },
@@ -4881,8 +4882,10 @@ onBeforeUnmount(() => {
       ref="threeCourtRef" :history="gameHistory" :active="threeActive" :paused="animationPaused"
       :duration="animationDuration" :capture-mode="disableTransitions" :capture-progress="captureProgress" :capture-time-ms="captureTimeMs"
       :names="playerDisplayNames" :numbers="playerJerseyNumbers" :active-player-id="activePlayerId"
+      :skill-metadata="episodeSkillMetadata"
       :policy-labels="threePolicyLabels"
       :situation-editing="situationEditing" :situation-selected="situationSelected"
+      :playback-running="playbackRunning"
       @place="emit('situation-place', $event)"
       @select="onThreePlayerSelect" @error="handleThreeError" />
     <svg v-show="!threeActive" class="board-svg" :viewBox="viewBox" preserveAspectRatio="xMidYMid meet" ref="svgRef">
