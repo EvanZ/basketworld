@@ -2,8 +2,9 @@
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { opponentChartData } from './pfsp'
 import { opponentUsagePlot } from './opponentUsagePlot'
+import { downloadChartPng } from './chartPng'
 
-const props = defineProps({ metrics: { type: Array, default: () => [] } })
+const props = defineProps({ metrics: { type: Array, default: () => [] }, runName: { type: String, default: '' } })
 const emit = defineEmits(['select-metric'])
 const chart = ref(null)
 const width = ref(640)
@@ -30,6 +31,16 @@ const description = row => {
 const pppBasis = computed(() => view.value === 'current'
   ? 'Current training update only'
   : 'Pooled training history since tracking began')
+async function downloadGraph() {
+  try {
+    await downloadChartPng(chart.value?.querySelector('svg'), {
+      title: 'Opponent usage and PPP', subtitle: `${props.runName || 'Training run'} · ${pppBasis.value}`,
+      legend: [{ label: 'Usage % (left axis)', color: '#60a5fa' }, { label: 'PPP scored (right axis)', color: '#6ee7b7' }, { label: 'PPP allowed (right axis)', color: '#fbbf24' }],
+      footer: `Observed assignments · ${data.value.basis} · excludes legal-random games`,
+      filename: `${props.runName || 'run'}-opponent-usage-${view.value}`,
+    })
+  } catch (err) { alert(`Could not download graph: ${err.message}`) }
+}
 </script>
 
 <template>
@@ -37,6 +48,7 @@ const pppBasis = computed(() => view.value === 'current'
     <div class="detail-section-heading">
       <h3>Opponent usage and PPP</h3>
       <span>{{ data.rows.length }} opponents<span v-if="data.capacity"> / {{ data.capacity }} slots</span></span>
+      <button v-if="data.rows.length && (data.games > 0 || plot.pppTicks.length)" type="button" class="chart-download" aria-label="Download opponent usage and PPP graph as PNG" title="Download PNG" @click="downloadGraph">↓ PNG</button>
     </div>
     <div class="opponent-chart-controls">
       <label>PPP view

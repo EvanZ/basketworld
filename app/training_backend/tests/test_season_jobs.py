@@ -257,6 +257,14 @@ def test_skill_rating_backfill_without_checkpoint_is_cached_and_preserves_inputs
         assert output['uncertainty']['requested']==2000
         for name,content in before.items():assert (directory/name).read_bytes()==content
         assert service.repository.games(sid)==sorted(results,key=lambda g:g['game_id'])
+        win_response=client.post(f'/api/v1/seasons/{sid}/skill-win-ratings')
+        assert win_response.status_code==200,win_response.text
+        win_output=win_response.json()['win_skill_ratings']
+        assert win_output['available'] and win_output['outcome']=='win_score'
+        assert win_output['estimator_version']=='season_skill_win_score_ridge_v1'
+        assert client.get(f'/api/v1/seasons/{sid}').json()['win_skill_ratings']==win_output
+        assert client.get(f'/api/v1/seasons/{sid}').json()['skill_ratings']==output
         monkeypatch.setattr('basketworld_jax.eval.season_skill_ratings.calculate_skill_ratings',lambda *a,**kw:pytest.fail('Cached ratings refitted'))
         assert client.post(f'/api/v1/seasons/{sid}/skill-ratings').json()['skill_ratings']==output
+        assert client.post(f'/api/v1/seasons/{sid}/skill-win-ratings').json()['win_skill_ratings']==win_output
         assert client.get(f'/api/v1/seasons/{sid}').json()['skill_ratings']==output

@@ -7,8 +7,20 @@ import {
   eloWarningMessages,
   fitLogElo,
   latestEloGainPerThousandUpdates,
+  nextEloEvaluation,
   prepareEloSeries,
 } from '../src/elo.js'
+
+test('next evaluation uses the updated run schedule even when the Elo artifact is stale', () => {
+  const summary = { latest: { update: 40000 }, next_evaluation_update: null }
+  const run = { target_updates: 100000, config: { historical_eval_updates: [40000, 45000, 50000] } }
+  assert.equal(nextEloEvaluation(summary, run), 45000)
+  assert.equal(nextEloEvaluation({ ...summary, latest: { update: 45000 } }, run), 50000)
+  assert.equal(nextEloEvaluation({ ...summary, latest: { update: 50000 } }, run), null)
+  assert.equal(nextEloEvaluation({ ...summary, next_evaluation_update: 45000 }, { config: {} }), 45000)
+  assert.equal(nextEloEvaluation(summary, { target_updates: 42000, config: { historical_eval_updates: [45000] } }), null)
+  assert.equal(nextEloEvaluation(summary, { target_updates: 50000, config: { historical_eval_updates: null }, command: ['--historical-eval-updates', '40000,45000'] }), 45000)
+})
 
 test('prepares a sorted Elo series and drops zero-game placeholder rows', () => {
   const series = prepareEloSeries({

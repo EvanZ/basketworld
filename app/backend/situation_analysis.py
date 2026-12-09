@@ -167,7 +167,7 @@ def capture(runtime, request):
         metadata['pass_targets'] = np.asarray(branch.static.pointer_pass_target_ids).tolist()
         metadata['skills'] = {name: jsonable(values[0]) for name, values in state_arrays.items()
                               if name.endswith(('_skill', '_pct'))}
-        metadata['policy_probability_context'] = 'One reproducible unforced decode; autoregressive probabilities are conditional on its preceding actions.'
+        metadata['policy_probability_context'] = 'Raw probabilities decode the player first; rollout probabilities average unforced autoregressive contexts for the rollout seeds.'
         return evaluator, state_arrays, metadata
 
 

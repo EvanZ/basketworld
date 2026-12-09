@@ -11,6 +11,17 @@ export function defensiveLaneViolationBannerPayload(actionResults) {
   };
 }
 
+export function reboundOutcomeBannerPayload(actionResults) {
+  const rebound = actionResults?.rebound || (Array.isArray(actionResults?.rebounds) ? actionResults.rebounds[0] : null);
+  if (!rebound || typeof rebound !== 'object') return null;
+  const player = rebound.winner ?? rebound.winner_player_id ?? rebound.player_id;
+  return {
+    text: rebound.offensive ? 'Offensive rebound' : rebound.defensive ? 'Defensive rebound' : 'Rebound',
+    kind: 'rebound', made: false, reboundText: null,
+    ...(Number.isInteger(player) && player >= 0 ? { playerId: player } : {}),
+  };
+}
+
 export function nonShotOutcomeBannerPayload(actionResults) {
   const checks = Array.isArray(actionResults?.checks) ? actionResults.checks : [];
   if (checks.some((entry) => entry?.violation)) {
@@ -33,5 +44,7 @@ export function nonShotOutcomeBannerPayload(actionResults) {
     made: false,
     kind: isSteal ? 'steal' : 'turnover',
     reboundText: null,
+    ...(isSteal && Number.isInteger(turnover.stolen_by) && turnover.stolen_by >= 0
+      ? { playerId: turnover.stolen_by } : {}),
   };
 }

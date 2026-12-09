@@ -1,3 +1,16 @@
+import { savedHistoricalEvalUpdates } from './configEditing.js'
+
+export function nextEloEvaluation(summary, run) {
+  const hasSavedSchedule = Array.isArray(run?.config?.historical_eval_updates)
+    || (Array.isArray(run?.command) && run.command.includes('--historical-eval-updates'))
+  if (!hasSavedSchedule) return summary?.next_evaluation_update ?? null
+  const latest = Number(summary?.latest?.update ?? 0)
+  const target = Number(run?.target_updates ?? run?.config?.num_updates ?? Infinity)
+  return savedHistoricalEvalUpdates(run)
+    .filter(value => Number.isSafeInteger(value) && value > latest && value <= target)
+    .sort((a, b) => a - b)[0] ?? null
+}
+
 export function prepareEloSeries(summary) {
   const raw = Array.isArray(summary?.points) ? summary.points : []
   return raw

@@ -12,7 +12,8 @@ from basketworld_jax.eval.season_artifacts import prepare_season, write_season_i
 from basketworld_jax.eval.season_checkpoint import verify_checkpoint
 from basketworld_jax.eval.season_results import SeasonResultStore
 from basketworld_jax.eval.season_ratings import summarize_season
-from basketworld_jax.eval.season_skill_ratings import FILENAME as SKILL_RATINGS_FILENAME, ensure_skill_ratings
+from basketworld_jax.eval.season_three_factors import calculate_season_three_factors
+from basketworld_jax.eval.season_skill_ratings import FILENAME as SKILL_RATINGS_FILENAME, WIN_FILENAME, ensure_skill_ratings
 from basketworld_jax.provenance import capture_source_provenance
 from .leagues import LeagueLibrary
 from .season_repository import SeasonRepository
@@ -175,17 +176,21 @@ class SeasonJobs:
         directory = self.directory(season_id)
         _, _, snapshot = read_season_inputs(directory)
         results = self.repository.games(str(season_id))
-        row.pop('schedule')
+        schedule = row.pop('schedule')
         row['league'] = snapshot
         row.update(summarize_season(snapshot, results))
+        row['three_factors'] = (calculate_season_three_factors(schedule, results)
+                                if row['status'] == 'completed' else None)
         row['games'] = [dict(game_id=g['game_id'], teams=[{'team_id': t['team_id'], 'points': t['points']} for t in g['teams']]) for g in results]
         ratings = directory / 'ratings.json'
         row['ratings'] = json.loads(ratings.read_text()) if ratings.exists() else None
         skill_ratings = directory / SKILL_RATINGS_FILENAME
         row['skill_ratings'] = json.loads(skill_ratings.read_text()) if skill_ratings.exists() else None
+        win_ratings = directory / WIN_FILENAME
+        row['win_skill_ratings'] = json.loads(win_ratings.read_text()) if win_ratings.exists() else None
         return row
 
-    def skill_ratings(self, season_id):
+    def skill_ratings(self, season_id, *, outcome='net_points'):
         # Backfill only derived results. Lock against deletion; no checkpoint
         # access, simulator launch, or mutation of the original season artifacts.
         with self.manager._lock:
@@ -194,7 +199,7 @@ class SeasonJobs:
                 raise RuntimeError('Skill ratings require a completed season.')
             directory = self.directory(season_id)
             manifest, schedule, snapshot = read_season_inputs(directory)
-            ensure_skill_ratings(directory, manifest, schedule, snapshot, self.repository.games(str(season_id)))
+            ensure_skill_ratings(directory, manifest, schedule, snapshot, self.repository.games(str(season_id)), outcome=outcome)
             self.repository.update(str(season_id))
         return self.detail(season_id)
 

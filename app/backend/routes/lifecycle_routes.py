@@ -37,6 +37,7 @@ from app.backend.env_access import env_view
 from app.backend.schemas import (
     ActionRequest,
     SituationRequest,
+    RecordedAttentionRequest,
     SituationAnalysisRequest,
     InitGameRequest,
     ListPoliciesRequest,
@@ -1265,6 +1266,18 @@ def _normalize_action_overrides(raw_actions, n_players: int) -> tuple[dict[int, 
                 continue
             overrides[idx] = action_idx
     return overrides, meta
+
+
+@router.post("/api/recorded_attention")
+def inspect_recorded_attention(request: RecordedAttentionRequest):
+    from app.backend.situations import recorded_attention
+    runtime = getattr(game_state, 'jax_runtime', None)
+    if runtime is None:
+        raise HTTPException(status_code=400, detail='Game not initialized.')
+    try:
+        return jsonable_encoder({'obs_tokens': recorded_attention(runtime, game_state, request.frame_id)})
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.post("/api/step")

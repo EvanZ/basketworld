@@ -234,17 +234,38 @@ export function sampleTransition(plan, progress, physiques = []) {
       release[1] += Math.sin(Math.PI * .22 / .56) * .48;
     }
     const rim = [...plan.basket]; rim[1] = 2.65;
+    const closeFinish = !shot.blocked && (shot.kind === 'layup' || shot.kind === 'dunk');
+    if (closeFinish) {
+      // Bring the ball up beside the rim before guiding it down into the hoop.
+      // A shooter can occupy the basket hex, so a simple interpolation from
+      // their hand to the rim otherwise takes the ball up through the net.
+      let dx = release[0] - rim[0], dz = release[2] - rim[2];
+      let distance = Math.hypot(dx, dz);
+      if (distance < .48) {
+        if (distance < .001) { dx = -Math.sin(plan.facing[shot.shooter]); dz = -Math.cos(plan.facing[shot.shooter]); distance = Math.hypot(dx, dz) || 1; }
+        release[0] = rim[0] + dx / distance * .48;
+        release[2] = rim[2] + dz / distance * .48;
+      }
+      release[1] = Math.max(release[1], rim[1] + .22);
+    }
     if (shot.blocked && shot.blocker !== null) {
       poses[shot.blocker].jump = Math.sin(Math.PI * clamp((t - 0.12) / 0.48)) * 0.65;
       poses[shot.blocker].gesture = t >= 0.12 && t < 0.6 ? 'block' : null;
     }
     const contact = shot.blocked && shot.blocker !== null ? handPoint(shot.blocker, 2.05) : rim;
     attachment = null;
-    if (t < 0.22) { ball = mix(handPoint(shot.shooter), release, smooth(t / 0.22)); phase = 'release'; }
+    if (t < 0.22) {
+      const hand = handPoint(shot.shooter);
+      if (closeFinish) {
+        const dx = hand[0] - rim[0], dz = hand[2] - rim[2], d = Math.hypot(dx, dz);
+        if (d < .48) { hand[0] = release[0]; hand[2] = release[2]; }
+      }
+      ball = mix(hand, release, smooth(t / 0.22)); phase = 'release';
+    }
     else if (t < 0.52) {
       const flight = (t - 0.22) / 0.3;
       ball = mix(release, contact, flight);
-      ball[1] += Math.sin(Math.PI * flight) * (shot.kind === 'jump' ? 1.6 : 0.2);
+      ball[1] += Math.sin(Math.PI * flight) * (shot.kind === 'jump' ? 1.6 : closeFinish ? .55 : .2);
       phase = shot.blocked ? 'block' : 'shot';
     } else if (rebound?.winner !== null && rebound?.winner !== undefined) {
       const winner = poses[rebound.winner];
@@ -279,10 +300,11 @@ export function sampleTransition(plan, progress, physiques = []) {
   } else if (pass) {
     const a = handPoint(pass.from), b = handPoint(pass.to);
     const u = clamp((t - 0.15) / 0.55);
-    poses[pass.from].gesture = t < 0.4 ? 'pass' : null;
-    poses[pass.to].gesture = t > 0.5 && t < 0.85 ? 'catch' : null;
+    poses[pass.from].gesture = !pass.stolen && t < 0.4 ? 'pass' : null;
+    poses[pass.to].gesture = pass.stolen && t >= .08 && t < .7 ? 'steal'
+      : t > 0.5 && t < 0.85 ? 'catch' : null;
     ball = mix(a, b, u);
-    ball[1] = pass.style === 'bounce'
+    ball[1] = !pass.stolen && pass.style === 'bounce'
       ? (u < .5 ? a[1] + (.17 - a[1]) * u * 2 : .17 + (b[1] - .17) * (u - .5) * 2)
       : a[1] + (b[1] - a[1]) * u + .15 * Math.sin(Math.PI * u);
     attachment = t < 0.15 ? pass.from : t >= 0.7 ? pass.to : null;
@@ -354,12 +376,19 @@ export function applyGuarding(frame, plan, timeMs) {
     const gap = distance(pose.position, frame.poses[holder].position);
     const turn = Math.abs(angleDelta(pose.facing, heading(pose.position, frame.poses[holder].position)));
     pose.guard = (1 - smooth((gap - 1.1) / 1.1)) * (1 - smooth((turn - Math.PI / 3) / (Math.PI / 3)));
-    if (pose.gesture || pose.contest > 0 || frame.dribbler !== holder) continue;
+    if (plan.shot || pose.gesture || pose.contest > 0 || frame.dribbler !== holder) continue;
     const seed = cosmeticSeed(`guard-${i}`), period = 4700 + seed % 2100;
     const beat = (Math.max(0, timeMs) + seed % period) % period;
     // A short reach and recovery roughly once every five to seven seconds.
     pose.swipe = pose.guard * (1 - smooth((gap - .95) / .55))
       * smooth(beat / 180) * (1 - smooth((beat - 180) / 380));
+    // Periodic one- or two-hand threat displays, independent of game events.
+    const contestPeriod = 6900 + seed % 2400;
+    const contestBeat = (Math.max(0, timeMs) + seed % contestPeriod) % contestPeriod;
+    const lift = pose.guard * smooth(contestBeat / 260) * (1 - smooth((contestBeat - 650) / 400));
+    const cycle = Math.floor((Math.max(0, timeMs) + seed % contestPeriod) / contestPeriod);
+    const arms = cosmeticSeed(`contest-${i}-${cycle}`) % 3;
+    pose.contestArms = [arms !== 1 ? lift : 0, arms !== 0 ? lift : 0];
   }
   return frame;
 }

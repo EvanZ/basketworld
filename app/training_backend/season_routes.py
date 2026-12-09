@@ -87,6 +87,10 @@ def season_router(service_getter):
     def skill_ratings(season_id: UUID):
         return invoke(lambda: service_getter().skill_ratings(str(season_id)))
 
+    @router.post('/seasons/{season_id}/skill-win-ratings')
+    def skill_win_ratings(season_id: UUID):
+        return invoke(lambda: service_getter().skill_ratings(str(season_id), outcome='win_score'))
+
     @router.delete('/seasons/{season_id}')
     def delete(season_id: UUID, request: SeasonDelete):
         return invoke(lambda: service_getter().delete(str(season_id), request.name))

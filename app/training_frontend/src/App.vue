@@ -7,6 +7,7 @@ import {
   eloWarningMessages,
   fitLogElo,
   latestEloGainPerThousandUpdates,
+  nextEloEvaluation,
   prepareEloSeries,
 } from './elo'
 import {
@@ -23,6 +24,7 @@ import { launchGitCommit, launchWorktreeState } from './runProvenance'
 import { pfspRows, metricDefinition } from './pfsp'
 import { isLegacyLayupMetric, metricPickerCatalog, scoringMetricGroup } from './scoringMetrics'
 import OpponentUsageChart from './OpponentUsageChart.vue'
+import { downloadChartPng } from './chartPng'
 import LeagueManager from './LeagueManager.vue'
 import LeagueSelector from './LeagueSelector.vue'
 import RosterMatchmaking from './RosterMatchmaking.vue'
@@ -351,6 +353,7 @@ const metricCardGroups = computed(() => {
 const eloPoints = computed(() => prepareEloSeries(eloSummary.value))
 const eloPlotPoints = computed(() => eloSparklineCoordinates(eloPoints.value))
 const latestElo = computed(() => eloPoints.value[eloPoints.value.length - 1] || null)
+const nextEloUpdate = computed(() => nextEloEvaluation(eloSummary.value, selected.value))
 const eloWarnings = computed(() => eloWarningMessages(eloSummary.value))
 const eloLogFit = computed(() => fitLogElo(eloPoints.value))
 const recentEloGainPerThousand = computed(() => latestEloGainPerThousandUpdates(eloPoints.value))
@@ -485,6 +488,30 @@ function metricStats(points) {
     max: Math.max(...values),
     step: latest.step,
   }
+}
+
+async function downloadMetricChart(event, metric) {
+  const stats = metricStats(metric.points)
+  try {
+    await downloadChartPng(event.currentTarget.closest('.sparkline-card')?.querySelector('svg'), {
+      title: metricLabel(metric.name), subtitle: `${selected.value?.name || 'Training run'} · ${metric.name}`,
+      footer: `Step ${metric.points[0].step.toLocaleString()}–${stats.step.toLocaleString()} · Latest ${formatMetricValue(stats.latest)} · Min ${formatMetricValue(stats.min)} · Max ${formatMetricValue(stats.max)}`,
+      filename: `${selected.value?.name || 'run'}-${metric.name}`,
+    })
+  } catch (err) { alert(`Could not download graph: ${err.message}`) }
+}
+
+async function downloadEloChart(event) {
+  const svg = event.currentTarget.closest('.elo-panel')?.querySelector('.elo-sparkline')
+  const rect = svg?.getBoundingClientRect()
+  try {
+    await downloadChartPng(svg, {
+      title: 'Deterministic checkpoint Elo', subtitle: selected.value?.name || 'Training run',
+      footer: `Updates U${eloPoints.value[0].update.toLocaleString()}–U${latestElo.value.update.toLocaleString()} · Latest Elo ${formatElo(latestElo.value.elo_rating)}`,
+      annotations: eloPlotPoints.value.map(point => ({ x: point.x / 420 * rect.width, y: point.y / 112 * rect.height, below: point.y < 34, text: formatElo(point.elo_rating) })),
+      filename: `${selected.value?.name || 'run'}-checkpoint-elo`,
+    })
+  } catch (err) { alert(`Could not download graph: ${err.message}`) }
 }
 
 function sparklinePoints(points) {
@@ -1333,6 +1360,7 @@ onBeforeUnmount(() => {
               <span v-if="eloSummary?.anchor_update" class="elo-anchor">
                 U{{ eloSummary.anchor_update }} = {{ formatElo(eloSummary.anchor_rating) }}
               </span>
+              <button v-if="eloSummary?.status === 'ready' && latestElo" type="button" class="chart-download" aria-label="Download Elo graph as PNG" title="Download PNG" @click="downloadEloChart">↓ PNG</button>
             </div>
             <p v-if="eloError" class="metric-error">{{ eloError }}</p>
             <div v-if="eloSummary?.status === 'ready' && latestElo" class="elo-content">
@@ -1343,7 +1371,7 @@ onBeforeUnmount(() => {
                 <div><span>Change</span><strong :class="{ positive: latestElo.elo_delta > 0, negative: latestElo.elo_delta < 0 }">{{ formatEloDelta(latestElo.elo_delta) }}</strong></div>
                 <div title="R² for an ordinary least-squares fit of Elo against the natural logarithm of training update."><span>Log-fit R²</span><strong>{{ eloLogFit ? eloLogFit.rSquared.toFixed(2) : '—' }}</strong></div>
                 <div title="Elo change between the latest two evaluated checkpoints, normalized to 1,000 training updates."><span>Recent / 1k</span><strong :class="{ positive: recentEloGainPerThousand > 0, negative: recentEloGainPerThousand < 0 }">{{ formatEloDelta(recentEloGainPerThousand) }}</strong></div>
-                <div><span>Next evaluation</span><strong>{{ eloSummary.next_evaluation_update ? `U${eloSummary.next_evaluation_update.toLocaleString()}` : 'Final milestone' }}</strong></div>
+                <div><span>Next evaluation</span><strong>{{ nextEloUpdate ? `U${nextEloUpdate.toLocaleString()}` : 'Final milestone' }}</strong></div>
               </div>
               <div class="elo-chart-wrap">
                 <div class="elo-chart-stage">
@@ -1396,7 +1424,7 @@ onBeforeUnmount(() => {
               </table>
             </details>
           <RosterMatchmaking v-if="selected?.config?.roster_source === 'league'" :key="selected.id" :run-id="selected.id" />
-            <OpponentUsageChart :key="selected.id" :metrics="availableMetrics" @select-metric="chooseMetric" />
+            <OpponentUsageChart :key="selected.id" :metrics="availableMetrics" :run-name="selected.name" @select-metric="chooseMetric" />
             <details v-if="pfspOpponents.length" class="pfsp-details">
               <summary>PFSP scores and sampling details</summary>
               <p class="pfsp-description">{{ metricDefinition('jax/train/pfsp/w') }}</p>
@@ -1463,7 +1491,10 @@ onBeforeUnmount(() => {
               <article v-for="metric in group.metrics" :key="metric.name" class="sparkline-card">
                 <div class="sparkline-card-heading">
                   <div><strong>{{ metricLabel(metric.name) }}</strong><small :title="metric.name">{{ metric.name }}</small></div>
-                  <button type="button" :aria-label="`Unpin ${metric.name}`" :title="`Unpin ${metric.name}`" @click="removeMetric(metric.name)">×</button>
+                  <div class="chart-actions">
+                    <button v-if="metric.points.length" type="button" class="chart-download" :aria-label="`Download ${metric.name} graph as PNG`" title="Download PNG" @click="downloadMetricChart($event, metric)">↓ PNG</button>
+                    <button type="button" :aria-label="`Unpin ${metric.name}`" :title="`Unpin ${metric.name}`" @click="removeMetric(metric.name)">×</button>
+                  </div>
                 </div>
                 <small v-if="metricDefinition(metric.name)">{{ metricDefinition(metric.name) }}</small>
                 <template v-if="metric.points.length">

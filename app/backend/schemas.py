@@ -323,6 +323,10 @@ class SituationRequest(BaseModel):
     frame_id: str | None = Field(default=None, max_length=64)
 
 
+class RecordedAttentionRequest(BaseModel):
+    frame_id: str = Field(min_length=1, max_length=64)
+
+
 class SituationAnalysisRequest(BaseModel):
     token: str
     selected_player: int = Field(ge=0, le=19)

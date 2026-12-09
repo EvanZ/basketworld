@@ -5,6 +5,27 @@ const source = await readFile(new URL('../src/three/presentation.js', import.met
 const { axial, courtCells, buildTransition, sampleTransition, defensiveAssignments, gaitForVelocity, blendInterruptedFrame, applyDribble, applyGuarding, shotContestDefenders, transitionDurationMs } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const state = (n = 8) => ({ positions: Array.from({ length: n }, (_, i) => [i % 4, Math.floor(i / 4)]), offense_ids: Array.from({ length: n / 2 }, (_, i) => i), ball_holder: 0, basket_position: [0, 1], court_width: 8, court_height: 7 });
 
+test('close finishes rise outside the rim before reaching it from above', () => {
+  for (const kind of ['layup', 'dunk']) {
+    for (const position of [[0, 1], [1, 1]]) {
+      const prev = state(); prev.positions[0] = position;
+      const next = structuredClone(prev);
+      next.last_action_results = { shots: { 0: { distance: kind === 'dunk' ? 0 : 1, is_dunk: kind === 'dunk', success: true } } };
+      const plan = buildTransition(next, prev), rim = axial(prev.basket_position);
+      let last = sampleTransition(plan, 0).ball;
+      for (let i = 1; i <= 520; i++) {
+        const ball = sampleTransition(plan, i / 1000).ball;
+        if (last[1] < 2.65 && ball[1] >= 2.65) {
+          assert.ok(Math.hypot(ball[0] - rim[0], ball[2] - rim[2]) >= .39, `${kind} rose through the rim`);
+        }
+        last = ball;
+      }
+      assert.ok(sampleTransition(plan, .5).ball[1] > 2.65, `${kind} approaches above the rim`);
+      assert.equal(sampleTransition(plan, .52).ball[1], 2.65);
+    }
+  }
+});
+
 test('shot defenders follow perimeter arc and range, or adjacent all-direction rim eligibility', () => {
   const s = { positions: [[0,0],[1,0],[2,0],[-1,0],[0,1],[5,0]], basket_position: [4,0], shot_pressure_enabled: true, shot_pressure_arc_degrees: 60 };
   assert.deepEqual(shotContestDefenders(s,s.positions,0,[1,2,3,4,5]),[1]);
@@ -49,17 +70,19 @@ test('hands rise on attempts regardless of outcome, using pre-shot positions and
 test('on-ball guarding and occasional swipes are deterministic and never change the ball or outcomes', () => {
   const s={...state(6),positions:[[0,0],[0,3],[1,3],[1,0],[5,0],[3,3]],basket_position:[4,0],defense_ids:[3,4,5]};
   const plan=buildTransition(s,s), before=JSON.stringify(plan);
-  let swipes=0,rest=0;
+  let swipes=0,rest=0,raises=0;
   for(let ms=0;ms<14000;ms+=100){
     const frame=applyDribble(sampleTransition(plan,1),plan,ms), ball=[...frame.ball];
     const guarded=applyGuarding(frame,plan,ms);
     assert.ok(guarded.poses[3].guard>.9);
     assert.equal(guarded.poses[4].swipe,0);assert.equal(guarded.poses[0].guard,0);
     if(guarded.poses[3].swipe>.1)swipes++;else rest++;
+    if(guarded.poses[3].contestArms?.some(v=>v>.1))raises++;
     assert.deepEqual(guarded.ball,ball);assert.equal(guarded.attachment,0);
     assert.deepEqual(guarded,applyGuarding(applyDribble(sampleTransition(plan,1),plan,ms),plan,ms));
   }
   assert.ok(swipes>=4 && rest>swipes*4,'Swipes must be occasional, with recovery');
+  assert.ok(raises>0 && raises<rest,'Arm raises must be occasional');
   assert.equal(JSON.stringify(plan),before);
   for(const changes of [{done:true},{game_phase:'awaiting_check'},{ball_holder:null}]){
     const p=buildTransition({...s,...changes},s);
@@ -173,6 +196,10 @@ test('replay style is stable and steals animate to the actual interceptor', () =
   const plan = buildTransition(next, prev);
   assert.equal(plan.pass.to, 6); assert.equal(plan.pass.stolen, true);
   assert.equal(plan.pass.style, buildTransition(structuredClone(next), structuredClone(prev)).pass.style);
+  const middle = sampleTransition(plan, .35);
+  assert.equal(middle.poses[6].gesture, 'steal');
+  assert.notEqual(middle.poses[0].gesture, 'pass');
+  assert.equal(applyGuarding(middle, plan, 1000).poses[6].gesture, 'steal');
   assert.equal(sampleTransition(plan, .8).attachment, 6);
 });
 

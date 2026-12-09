@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from './api'
 import TrainingRosterRankings from './TrainingRosterRankings.vue'
+import { actualWinRate } from './rosterRankings'
 const props = defineProps({ runId: { type: String, required: true } })
 const data = ref(null), error = ref(''), learner = ref(0), mode = ref(0)
 const sortKey = ref('name'), direction = ref(1)
@@ -20,14 +21,20 @@ const rows = computed(() => {
   const d = data.value, m = Number(mode.value), a = Number(learner.value)
   return d.teams.map((t, i) => ({ ...t, probability: d.probabilities[m][a][i],
     win: d.win_scores[m][a][i], games: d.completed_games[m][a][i],
+    actualWinRate: actualWinRate(d.wins[m][a][i], d.completed_games[m][a][i]),
     evidence: d.weighted_evidence[m][a][i], actual: d.actual_selections[m][a][i], expected: d.expected_selections[m][a][i],
-  })).sort((a,b) => direction.value * (typeof a[sortKey.value] === 'string' ? a[sortKey.value].localeCompare(b[sortKey.value]) : a[sortKey.value] - b[sortKey.value]) || a.name.localeCompare(b.name))
+  })).sort((a,b) => {
+    const x = a[sortKey.value], y = b[sortKey.value]
+    if (x === null || y === null) return x === y ? a.name.localeCompare(b.name) : x === null ? 1 : -1
+    return direction.value * (typeof x === 'string' ? x.localeCompare(y) : x - y) || a.name.localeCompare(b.name)
+  })
 })
 function sort(key) { if (sortKey.value === key) direction.value *= -1; else { sortKey.value = key; direction.value = key === 'name' ? 1 : -1 } }
 const percent = x => `${(100 * x).toFixed(1)}%`
 const name = id => id < 0 ? 'Fresh roster' : data.value.teams[id]?.name || 'Unknown roster'
 const checkpoint = info => info?.update_index != null ? `U${info.update_index}` : (info?.source || 'Unknown')
-const columns = [{key:'name', label:'Opponent roster'}, {key:'win', label:'Estimated win score'}, {key:'games',label:'Completed games'}, {key:'evidence', label:'Weighted evidence'}, {key:'probability',label:'Selection probability'}, {key:'expected',label:'Expected selections'}, {key:'actual',label:'Actual selections'}]
+const estimateHelp = 'Estimated score for this matchup using recent results with decaying evidence and a neutral 50% prior. Wins count as 1, ties as 0.5, losses as 0. Results combine the historical opponent checkpoints faced.'
+const columns = [{key:'name', label:'Opponent roster'}, {key:'win', label:'Estimated win score', title:estimateHelp}, {key:'actualWinRate', label:'Actual win %', title:'Cumulative wins divided by completed games; ties are not wins.'}, {key:'games',label:'Completed games'}, {key:'evidence', label:'Weighted evidence'}, {key:'probability',label:'Selection probability'}, {key:'expected',label:'Expected selections'}, {key:'actual',label:'Actual selections'}]
 </script>
 <template>
   <section class="roster-matchmaking">
@@ -48,10 +55,10 @@ const columns = [{key:'name', label:'Opponent roster'}, {key:'win', label:'Estim
       </div>
       <p>Selection counts: U{{ data.window_start }}–U{{ data.window_end }}. Expected counts sum probabilities used for eligible league-versus-league assignments. Current probabilities may have changed.</p>
       <div class="table-scroll"><table>
-        <thead><tr><th v-for="c in columns" :key="c.key" :aria-sort="sortKey === c.key ? (direction === 1 ? 'ascending' : 'descending') : 'none'"><button @click="sort(c.key)">{{ c.label }} {{ sortKey === c.key ? (direction === 1 ? '↑' : '↓') : '' }}</button></th></tr></thead>
-        <tbody><tr v-for="r in rows" :key="r.id"><td>{{ r.name }}</td><td>{{ percent(r.win) }} <small v-if="r.games === 0">(prior only)</small></td><td>{{ r.games.toLocaleString() }}</td><td>{{ r.evidence.toFixed(1) }}</td><td>{{ percent(r.probability) }}</td><td>{{ r.expected.toFixed(1) }}</td><td>{{ r.actual.toLocaleString() }}</td></tr></tbody>
+        <thead><tr><th v-for="c in columns" :key="c.key" :title="c.title" :aria-sort="sortKey === c.key ? (direction === 1 ? 'ascending' : 'descending') : 'none'"><button @click="sort(c.key)">{{ c.label }} {{ sortKey === c.key ? (direction === 1 ? '↑' : '↓') : '' }}</button></th></tr></thead>
+        <tbody><tr v-for="r in rows" :key="r.id"><td>{{ r.name }}</td><td :title="estimateHelp">{{ percent(r.win) }} <small v-if="r.games === 0">(prior only)</small></td><td>{{ r.actualWinRate == null ? '—' : percent(r.actualWinRate) }}</td><td>{{ r.games.toLocaleString() }}</td><td>{{ r.evidence.toFixed(1) }}</td><td>{{ percent(r.probability) }}</td><td>{{ r.expected.toFixed(1) }}</td><td>{{ r.actual.toLocaleString() }}</td></tr></tbody>
       </table></div>
-      <p>Completed games are cumulative. Weighted evidence applies a {{ data.config.roster_pfsp_half_life_updates }}-update half-life, is capped at {{ data.config.roster_pfsp_max_effective_games }} games, and excludes the two prior pseudo-games. The display window does not limit estimator history.</p>
+      <p>Actual win % is cumulative wins divided by completed games; ties are not wins. Weighted evidence applies a {{ data.config.roster_pfsp_half_life_updates }}-update half-life, is capped at {{ data.config.roster_pfsp_max_effective_games }} games, and excludes the two prior pseudo-games. The display window does not limit estimator history.</p>
       <details><summary>Learner roster exposure · last 100 updates</summary>
         <div class="exposure"><span v-for="(t,i) in data.teams" :key="t.id">{{ t.name }}: <strong>{{ data.learner_selections[i] }}</strong></span></div>
         <p>Counts persistent learner selections against either league or fresh opponents, across action modes.</p>

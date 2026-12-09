@@ -166,6 +166,27 @@ def _apply(runtime, draft):
     return True
 
 
+def recorded_attention(runtime, game, frame_id):
+    """Inspect a recorded frame without changing its live endpoint or RNGs."""
+    from app.backend.live_history import restore_frame
+    from app.backend.inference_adapters import unwrap_inference_model
+    with runtime._episode_lock:
+        # restore_snapshot rebuilds the environment and invalidates compiled
+        # kernels. Do that on a copy, not on the live Fast Mode runtime.
+        branch = copy.copy(runtime)
+        branch_game = copy.copy(game)
+        models = [runtime.raw_model, unwrap_inference_model(runtime.opponent_policy)]
+        keys = [(model, getattr(model, '_sample_key', None)) for model in models if model is not None and hasattr(model, '_sample_key')]
+        try:
+            restore_frame(branch, branch_game, frame_id)
+            branch._clear_attention_payload_cache()
+            state = branch.get_full_game_state(branch_game)
+            return state.get('obs_tokens')
+        finally:
+            for model, key in keys:
+                model._sample_key = key
+
+
 def situation_command(runtime, game, command, token=None, draft=None, frame_id=None):
     with runtime._episode_lock:
         situation_status(runtime)

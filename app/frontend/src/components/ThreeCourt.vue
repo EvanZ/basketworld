@@ -17,6 +17,7 @@ if (import.meta.hot) {
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { buildTransition, canDribble, transitionDurationMs } from '@/three/presentation';
+import { viewportOutcomeBanner } from '@/three/viewportOutcome';
 import PhysicalAppearancePanel from './PhysicalAppearancePanel.vue';
 import { DEFAULT_PHYSIQUE, migratePhysiqueSettings, validatePhysique, physiqueRosterKey, samplePhysiques } from '@/three/physique';
 
@@ -32,15 +33,22 @@ const props = defineProps({
   policyLabels: { type: Array, default: () => ([]) },
 });
 const emit = defineEmits(['select', 'place', 'error']);
-const canvas = ref(null), policyCanvas = ref(null), showGrid = ref(true), showNames = ref(true);
+const canvas = ref(null), policyCanvas = ref(null), showGrid = ref(true), showNames = ref(true), viewportBanner = ref(null);
 const cameraTool = ref('orbit');
 const showJumbotron = ref(true);
+const showCourtScore = ref(false);
 // Reloading this component rebuilds the WebGL material after renderer edits.
 const showSkillBoard = ref(true), pinnedSkillPlayer = ref(null);
 watch(() => props.playbackRunning, running => { if (running) pinnedSkillPlayer.value = null; });
 function selectPlayer(id) {
   if (!props.playbackRunning) pinnedSkillPlayer.value = id;
   emit('select', id);
+}
+function bannerPlayer(playerId) {
+  if (playerId == null) return '';
+  const number = props.numbers[playerId];
+  const name = props.names[playerId];
+  return `${number != null ? `#${number} ` : ''}${name ? String(name).trim().split(/\s+/).at(-1) : `Player ${playerId}`}`;
 }
 const storageKey = 'basketworld.3d.physique.v1';
 function loadSettings() {
@@ -97,8 +105,10 @@ function updateRenderer(Renderer) {
   scene.bindPointerHandlers({ onSelect: selectPlayer, onPlace: value => emit('place', value) });
   // A renderer edit can change clothing without changing roster inputs.
   delete scene.rosterKey;
+  if (!scene.courtScoreboard) delete scene.layoutKey;
   if (scene.floorFg) delete scene.floorFg.userData.paintKey;
   scene.setState(plans.at(-1), props.names, props.numbers, physiques.value);
+  scene.resize();
   draw();
 }
 rendererSubscribers.add(updateRenderer);
@@ -112,11 +122,15 @@ function draw() {
     scene.situationEditing = props.situationEditing;
     scene.situationSelected = props.situationSelected;
     scene.skillBoardVisible = showSkillBoard.value;
+    scene.courtScoreVisible = showCourtScore.value;
     scene.skillBoardMetadata = props.skillMetadata;
     const lastHolder = [...props.history].reverse().find(state => Number.isInteger(state.ball_holder) && state.ball_holder >= 0)?.ball_holder;
     scene.skillBoardPlayer = pinnedSkillPlayer.value ?? (props.situationEditing ? props.situationSelected : null) ?? plans.at(-1)?.state?.ball_holder ?? lastHolder;
     if (scene.situationMarker) scene.situationMarker.visible = props.situationEditing && scene.situationMarker.visible;
     const timeMs = props.captureMode ? props.captureTimeMs ?? plans.slice(0, -1).reduce((sum, plan) => sum + transitionDurationMs(plan.state, props.duration), 0) + props.captureProgress * transitionDurationMs(plans.at(-1)?.state, props.duration) : visualTimeMs;
+    const banner = viewportOutcomeBanner(plans.at(-1), props.captureMode ? props.captureProgress : progress);
+    if (banner?.kind !== viewportBanner.value?.kind || banner?.text !== viewportBanner.value?.text
+      || banner?.playerId !== viewportBanner.value?.playerId) viewportBanner.value = banner;
     scene.draw(props.captureMode ? props.captureProgress : progress, { grid: showGrid.value, names: showNames.value, jumbotron: showJumbotron.value, activePlayerId: props.situationEditing ? props.situationSelected : props.activePlayerId, origin: props.captureMode ? null : interruptedFrame, timeMs });
   }
   catch (error) { cancel(); emit('error', error); }
@@ -173,7 +187,7 @@ watch(() => props.active, (active) => {
   if (active) { sync(false); progress = 1; scene.resize(); draw(); }
   else cancel();
 }, { flush: 'post' });
-watch([showGrid, showNames, showJumbotron, showSkillBoard, pinnedSkillPlayer, () => props.activePlayerId, () => props.situationEditing, () => props.situationSelected], draw);
+watch([showGrid, showNames, showJumbotron, showSkillBoard, showCourtScore, pinnedSkillPlayer, () => props.activePlayerId, () => props.situationEditing, () => props.situationSelected], draw);
 watch(cameraTool, draw);
 watch(() => props.policyLabels, draw, { flush: 'post' });
 watch(() => props.skillMetadata, draw, { flush: 'post' });
@@ -205,11 +219,15 @@ defineExpose({
     <div class="three-court-viewport">
       <canvas ref="canvas" class="three-court-canvas" :class="{ 'pan-active': cameraTool === 'pan' }" :aria-label="`3D basketball court. Drag to ${cameraTool}, scroll to zoom. ${situationEditing ? 'Click a player, then an empty hex to place them.' : 'Click a player to select them.'}`" />
       <canvas ref="policyCanvas" class="three-policy-canvas" :aria-label="policyLabels.length ? policyLabels.map(label => `${label.title}: ${label.rows.map(row => row.text).join(', ')}`).join('; ') : 'Policy labels hidden or unavailable'" />
+      <div v-if="viewportBanner" class="three-outcome-banner" role="status" aria-live="polite">
+        <div><strong>{{ viewportBanner.text }}</strong><span v-if="viewportBanner.playerId != null">{{ bannerPlayer(viewportBanner.playerId) }}</span></div>
+      </div>
     </div>
     <div class="three-court-controls" data-capture-hide>
       <label><input v-model="showGrid" type="checkbox" :disabled="captureMode"> Hex grid</label>
       <label><input v-model="showNames" type="checkbox" :disabled="captureMode"> Names</label>
       <label><input v-model="showJumbotron" type="checkbox" :disabled="captureMode"> Jumbotron</label>
+      <label><input v-model="showCourtScore" type="checkbox" :disabled="captureMode"> Court score &amp; clocks</label>
       <label><input v-model="showSkillBoard" type="checkbox" :disabled="captureMode"> Skill board</label>
       <button type="button" :disabled="captureMode" :aria-pressed="cameraTool === 'orbit'" @click="cameraTool = 'orbit'">Orbit</button>
       <button type="button" :disabled="captureMode" :aria-pressed="cameraTool === 'pan'" @click="cameraTool = 'pan'">Pan</button>
@@ -217,7 +235,7 @@ defineExpose({
       <button type="button" :disabled="captureMode" @click="scene?.resetCamera(true)">Overhead</button>
       <span>Drag to {{ cameraTool }} · Right-drag to pan · Scroll to zoom</span>
       <span>FG% painted in front of the ball handler = current shot success chance</span>
-      <span v-if="policyLabels.some(label => !label.floor)">Move / Pass / Shoot = policy probability · Click a player to toggle their policy labels</span>
+      <span v-if="policyLabels.some(label => !label.floor)">Move / Pass / Shoot = player-first policy probability · Click a player to toggle their policy labels</span>
     </div>
     <PhysicalAppearancePanel :settings="physiqueSettings" :samples="physiques" :state="appearanceState"
       :names="names" :numbers="numbers" :disabled="captureMode" :sampling-error="samplingError" @update:settings="updatePhysiqueSettings" @sample="resamplePhysiques" />
@@ -228,7 +246,10 @@ defineExpose({
 .three-court { width: 100%; position: relative; background: #14232a; border-radius: 12px; overflow: hidden; }
 .three-court-viewport { position: relative; }
 .three-policy-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.three-court-canvas { display: block; width: 100%; height: clamp(400px, 78vw, 900px); touch-action: none; }
+.three-outcome-banner { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); padding: 8px 16px; color: #fff; background: rgba(7, 25, 40, .9); border: 2px solid #ffca59; border-radius: 5px; font-size: clamp(16px, 2vw, 24px); text-shadow: 0 1px 2px #000; pointer-events: none; }
+.three-outcome-banner > div { display: flex; gap: .65em; align-items: center; }
+.three-outcome-banner strong { color: #ffca59; letter-spacing: .08em; text-transform: uppercase; }
+.three-court-canvas { display: block; width: 100%; height: clamp(480px, 95vw, 1120px); touch-action: none; }
 .three-court-canvas.pan-active { cursor: grab; }
 .three-court-canvas.pan-active:active { cursor: grabbing; }
 .three-court-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 9px 12px; color: #dae9e8; font-size: 12px; }

@@ -161,6 +161,11 @@ def run_season(directory, *, should_stop=None, progress=None):
                             should_stop=should_stop) is None:
         report('stopped', 'stopped')
         return 'stopped'
+    report('win skill ratings')
+    if ensure_skill_ratings(directory, manifest, schedule, league, list(store.completed().values()),
+                            should_stop=should_stop, outcome='win_score') is None:
+        report('stopped', 'stopped')
+        return 'stopped'
     report('completed', 'completed')
     return 'completed'
 

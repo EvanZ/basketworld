@@ -224,6 +224,7 @@ const props = defineProps({
     type: String,
     default: '',
   },
+  attentionMountEl: { type: null, default: null },
 });
 
 const teamNames = computed(() => teamDisplayNames(props.gameState, { nicknameOnly: true }));
@@ -8353,6 +8354,12 @@ function formatTokenValue(value) {
   return numeric.toFixed(4);
 }
 
+function formatAttentionValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? (numeric === 0 ? '0' : numeric.toPrecision(2)) : '—';
+}
+
 function attentionColor(value) {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) {
@@ -13742,13 +13749,16 @@ function offenseSkillDeltaLabel(idx) {
       </div>
     </div>
 
-    <!-- Attention Tab -->
-    <div v-if="activeTab === 'attention'" class="tab-content">
+    <!-- Keep the original tab usable in standalone contexts; the dev app
+         places this same live visualization alongside the box score. -->
+    <div v-if="activeTab === 'attention' && attentionMountEl" class="tab-content">The attention map is shown beside the box score above.</div>
+    <Teleport :to="attentionMountEl || 'body'" :disabled="!attentionMountEl">
+    <div v-if="attentionMountEl || activeTab === 'attention'" class="tab-content" :class="{ 'attention-compact': attentionMountEl }">
       <div class="observation-section">
         <div class="token-section">
           <h4>Attention Map (Set-Observation)</h4>
           <div v-if="!obsTokens" class="no-data">
-            No token data available.
+            {{ props.gameState?.fast_mode ? 'Attention is unavailable while Fast Mode is playing; pause to calculate it.' : 'No token data available.' }}
           </div>
           <div v-else class="token-attn-section">
             <div v-if="tokenAttentionMatrix.length === 0" class="no-data">
@@ -13779,12 +13789,6 @@ function offenseSkillDeltaLabel(idx) {
                   Download PNG
                 </button>
               </div>
-              <div class="token-attn-note" v-if="tokenAttentionSubtitle">
-                {{ tokenAttentionSubtitle }}
-              </div>
-              <div class="token-attn-note" v-if="tokenAttentionRuntimeSummary">
-                {{ tokenAttentionRuntimeSummary }}
-              </div>
               <div class="token-table-scroll">
                 <table class="observation-table token-table token-attn-table">
                   <thead>
@@ -13804,7 +13808,7 @@ function offenseSkillDeltaLabel(idx) {
                         class="value-mono"
                         :style="attentionCellStyle(val)"
                       >
-                        {{ formatTokenValue(val) }}
+                        {{ formatAttentionValue(val) }}
                       </td>
                     </tr>
                   </tbody>
@@ -13815,6 +13819,7 @@ function offenseSkillDeltaLabel(idx) {
         </div>
       </div>
     </div>
+    </Teleport>
       </div>
     </Teleport>
   </div>
@@ -15238,6 +15243,7 @@ function offenseSkillDeltaLabel(idx) {
 .token-attn-table td {
   text-align: center;
   white-space: nowrap;
+  border-radius: 0;
 }
 
 .token-attn-table th,
@@ -15245,6 +15251,21 @@ function offenseSkillDeltaLabel(idx) {
   white-space: pre;
   line-height: 1.4;
 }
+
+/* The pinned attention map shares the court column with the box score. */
+.attention-compact .token-section { margin-top: 0; }
+.attention-compact .token-table-scroll { overflow: visible; }
+.attention-compact .token-table-scroll .token-attn-table {
+  width: 100%; min-width: 0; table-layout: fixed;
+}
+.attention-compact .token-attn-table th,
+.attention-compact .token-attn-table td {
+  padding: 2px 1px; font-size: clamp(7px, 1.8cqw, 10px);
+  letter-spacing: 0; line-height: 1.1; white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.attention-compact .token-attn-table th:first-child,
+.attention-compact .token-attn-table td:first-child { width: 19%; }
 
 .group-label {
   font-weight: 600;

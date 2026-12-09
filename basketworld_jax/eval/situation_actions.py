@@ -83,6 +83,8 @@ class PossessionActionEvaluator:
             raise ValueError('The selected player has no legal actions.')
         self.step = jax.jit(self._step)
         self.root_policy = jax.jit(self._root_policy)
+        self.root_policy_batch = jax.jit(jax.vmap(self._root_policy))
+        self.root_raw_policy = jax.jit(self._root_raw_policy)
 
     def _team(self, state, team, key, forced_action):
         jax, jnp, raw = self.jax, self.jnp, self.models[team]
@@ -110,6 +112,18 @@ class PossessionActionEvaluator:
         _, probabilities = self._team(self.state, self.selected_team, key, -1)
         return probabilities[self.team_ids[self.selected_team].index(self.selected_player)]
 
+    def _root_raw_policy(self, key):
+        raw = self.models[self.selected_team]
+        if str(getattr(raw.spec, 'team_action_mode', 'independent')) != 'autoregressive':
+            return self._root_policy(key)
+        ids = self.jnp.asarray(self.team_ids[self.selected_team], dtype=self.jnp.int32)
+        role = self.jnp.where(self.state.offense_team == self.selected_team, self.role_flags[0], self.role_flags[1])
+        obs = build_policy_observation_batch_with_role_flag(self.static, self.state, role, self.jnp, **_observation_kwargs(raw.spec))
+        obs = _adapt_policy_observation_to_spec(obs, self.static, raw.spec, self.jnp)
+        context = build_policy_intent_context_batch_with_role_flag(self.static, self.state, role, self.jnp)
+        mask = build_action_masks_batch(self.static, self.state, self.jnp)[:, ids]
+        return raw._player_first_runner(raw.params, obs, mask, context)[self.team_ids[self.selected_team].index(self.selected_player)]
+
     def _step(self, states, keys, forced_actions):
         jax, jnp = self.jax, self.jnp
         def choose(state, key, forced):
@@ -131,7 +145,15 @@ class PossessionActionEvaluator:
         jax, jnp = self.jax, self.jnp
         base = jax.random.PRNGKey(seed)
         root_key = jax.random.fold_in(base, 0x7fffffff)
-        probabilities = np.asarray(self.root_policy(root_key)).tolist()
+        raw_probabilities = np.asarray(self.root_raw_policy(root_key)).tolist()
+        # Match the policy keys used on the first rollout step, without forcing
+        # the selected player's action. Average over player orders and prior actions.
+        sums = np.zeros(len(raw_probabilities), dtype=float)
+        for offset in range(0, count, 16):
+            indices = jnp.asarray(np.arange(offset, min(offset + 16, count)), dtype=jnp.uint32)
+            keys = jax.vmap(lambda i: jax.random.split(jax.random.fold_in(base, i), 4)[1 + self.selected_team])(indices)
+            sums += np.asarray(self.root_policy_batch(keys)).sum(axis=0)
+        probabilities = (sums / count).tolist()
         reference = max(self.actions, key=lambda a: (probabilities[a], -a))
         samples = []
         start_scores = np.array([np.asarray(self.state.team_a_score)[0], np.asarray(self.state.team_b_score)[0]])
@@ -177,7 +199,11 @@ class PossessionActionEvaluator:
                                 'players': [[p[f] for f in BOX_SCORE_FIELDS] for p in players[row]],
                                 'unattributed_turnovers': turnovers[row]})
             progress(min(count, offset + chunk_size) * len(self.actions), count * len(self.actions))
-        return {'rows': summarize(samples, self.actions, probabilities, reference, self.team_ids, self.selected_team),
+        rows = summarize(samples, self.actions, probabilities, reference, self.team_ids, self.selected_team)
+        for row in rows:
+            row['raw_probability'] = float(raw_probabilities[row['action']])
+        return {'rows': rows,
+                'policy_probability_method': 'mean_unforced_rollout_contexts',
                 'samples': samples, 'box_score_fields': list(BOX_SCORE_FIELDS), 'reference_action': reference,
                 'probabilities': probabilities, 'selected_team': self.selected_team, 'team_ids': self.team_ids,
                 'interval_method': '95% normal approximation; paired differences; common completed seed indices',

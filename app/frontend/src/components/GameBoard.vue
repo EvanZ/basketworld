@@ -10,7 +10,7 @@ import {
   interactionHandPairPose,
   shotReleaseGesture,
 } from '@/utils/interactionHands';
-import { nonShotOutcomeBannerPayload } from '@/utils/outcomeBanners';
+import { nonShotOutcomeBannerPayload, reboundOutcomeBannerPayload } from '@/utils/outcomeBanners';
 import { resolveRenderableState } from '@/utils/renderableState';
 import { stableBoardViewBox } from '@/utils/boardViewBox';
 import { resolveEpisodeSkillMetadata } from '@/utils/episodeSkillMetadata';
@@ -613,6 +613,7 @@ function shotAttemptBannerPayload(
   actionResults = null,
   scoringTeam = null,
   eventKey = null,
+  shooterId = null,
 ) {
   if (!shotResult || typeof shotResult !== 'object') return null;
   const made = Boolean(shotResult.success);
@@ -624,6 +625,8 @@ function shotAttemptBannerPayload(
     kind: shotResult.blocked ? 'blocked' : made ? 'made' : 'missed',
     scoringTeam: made ? scoringTeam : null,
     reboundText: made ? null : reboundBannerText(actionResults),
+    playerId: Number.isInteger(shooterId) ? shooterId : null,
+    rebound: made ? null : reboundOutcomeBannerPayload(actionResults),
   };
 }
 
@@ -645,8 +648,10 @@ function shotAttemptBannerPayloadForState(state) {
     actionResults,
     scoringTeam,
     eventKey,
+    shooterId,
   )
-    ?? nonShotOutcomeBannerPayload(actionResults);
+    ?? nonShotOutcomeBannerPayload(actionResults)
+    ?? reboundOutcomeBannerPayload(actionResults);
 }
 
 function clearShotAttemptBanner() {
@@ -662,12 +667,14 @@ function triggerShotAttemptBanner(
   actionResults = null,
   scoringTeam = null,
   eventKey = null,
+  shooterId = null,
 ) {
   const payload = shotAttemptBannerPayload(
     shotResult,
     actionResults,
     scoringTeam,
     eventKey,
+    shooterId,
   );
   if (!payload) return;
   triggerOutcomeBanner(payload);
@@ -2684,8 +2691,8 @@ const hexDirections = [
 
 const policyProbsForDisplay = computed(() => {
   const gs = currentGameState.value;
-  if (props.isManualStepping && gs?.policy_probabilities) {
-    return gs.policy_probabilities;
+  if (props.isManualStepping && gs?.raw_policy_probabilities) {
+    return gs.raw_policy_probabilities;
   }
   return props.policyProbabilities;
 });
@@ -4575,6 +4582,8 @@ watch(
 
     const shots = state.last_action_results?.shots;
     if (!shots || Object.keys(shots).length === 0) {
+      const reboundBanner = !turnoverOrViolationBanner && reboundOutcomeBannerPayload(state.last_action_results);
+      if (reboundBanner) triggerOutcomeBanner(reboundBanner);
       clearShotFlash();
       clearReboundFlash();
       clearShotJump();
@@ -4637,6 +4646,7 @@ watch(
       state.last_action_results,
       getPlayerOwner(state, shotData.shooterId),
       shotOutcomeEventKey(state, shotData.shooterId, shotData.result),
+      shotData.shooterId,
     );
     const shotDurationMs = triggerShotFlash(
       shotData.shooterId,
@@ -6151,7 +6161,7 @@ onBeforeUnmount(() => {
       </g>
 
     </svg>
-    <div v-if="multiPossessionScoreboard" class="board-scoreboard-row">
+    <div v-if="multiPossessionScoreboard && !threeActive" class="board-scoreboard-row">
       <span class="board-brand-logo-frame">
         <img
           :src="basketworldLogo"
@@ -6278,7 +6288,7 @@ onBeforeUnmount(() => {
       </div>
       </section>
     </div>
-    <div v-if="multiPossessionScoreboard || fastSelfPlayWarming || playCallBadge" class="board-banner-area">
+    <div v-if="!threeActive && (multiPossessionScoreboard || fastSelfPlayWarming || playCallBadge)" class="board-banner-area">
       <div
         v-if="fastSelfPlayWarming"
         class="fast-mode-warming-banner"
@@ -6405,6 +6415,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: stretch;
   container-type: inline-size;
+}
+
+.game-board-container.three-active {
+  display: flex;
+  flex-direction: column;
 }
 
 .shot-clock-overlay {
@@ -7049,6 +7064,17 @@ onBeforeUnmount(() => {
   gap: 0.35rem;
   max-width: calc(100% - 1rem);
   margin: 0 0 0.35rem;
+}
+
+.three-active .board-toolbar {
+  position: relative;
+  top: auto;
+  left: auto;
+  align-self: center;
+  order: 1;
+  justify-content: center;
+  max-width: calc(100% - 1rem);
+  margin: 0.45rem 0;
 }
 
 .multi-possession-board .gameplay-controls-row {

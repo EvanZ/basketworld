@@ -552,6 +552,7 @@ class _TeamPolicyOutput:
     probs_by_player: dict[int, list[float]]
     values: float
     attention_weights: np.ndarray | None
+    raw_probs_by_player: dict[int, list[float]] | None = None
     selector_logits: np.ndarray | None = None
     selector_values: np.ndarray | None = None
 
@@ -632,6 +633,7 @@ class JaxDevRuntime:
         self._rng_seed = int(rng_seed)
         self._rng_key = self.jax.random.PRNGKey(self._rng_seed)
         self._last_policy_probs: dict[int, list[float]] | None = None
+        self._last_raw_policy_probs: dict[int, list[float]] | None = None
         self._last_attention_payload: dict[str, Any] | None = None
         self._last_attention_payloads: dict[str, dict[str, Any] | None] = {
             "offense": None,
@@ -975,6 +977,7 @@ class JaxDevRuntime:
                 self._box_score_unattributed_turnovers
             ),
             "last_policy_probs": None if lightweight else copy.deepcopy(self._last_policy_probs),
+            "last_raw_policy_probs": None if lightweight else copy.deepcopy(self._last_raw_policy_probs),
             "last_attention_payload": None if lightweight else copy.deepcopy(self._last_attention_payload),
             "last_attention_payloads": None if lightweight else copy.deepcopy(self._last_attention_payloads),
             "last_completed_pass_boundary": bool(self._last_completed_pass_boundary),
@@ -1032,6 +1035,7 @@ class JaxDevRuntime:
             or {"team_a": 0, "team_b": 0}
         )
         self._last_policy_probs = copy.deepcopy(snapshot.get("last_policy_probs"))
+        self._last_raw_policy_probs = copy.deepcopy(snapshot.get("last_raw_policy_probs"))
         self._last_attention_payload = copy.deepcopy(snapshot.get("last_attention_payload"))
         payloads = snapshot.get("last_attention_payloads")
         if isinstance(payloads, dict):
@@ -1632,10 +1636,15 @@ class JaxDevRuntime:
                 raw.jax.device_get(masked_out.get("values", [0.0])),
                 dtype=np.float32,
             ).reshape(-1)
+        raw_probs_by_player = {}
         if include_diagnostics:
             probs = np.asarray(raw.jax.device_get(masked_out["probs"][0]), dtype=np.float32)
+            raw_probs = (np.asarray(raw.jax.device_get(raw._player_first_runner(
+                raw.params, flat_obs, team_action_mask, intent_context)), dtype=np.float32)
+                if autoregressive else probs)
             for idx, pid in enumerate(team_ids):
                 probs_by_player[int(pid)] = probs[idx].astype(float).tolist()
+                raw_probs_by_player[int(pid)] = raw_probs[idx].astype(float).tolist()
             attention = masked_out.get("attention_weights")
             attention_np = (
                 np.asarray(raw.jax.device_get(attention[0]), dtype=np.float32)
@@ -1647,6 +1656,7 @@ class JaxDevRuntime:
             probs_by_player=probs_by_player,
             values=float(values[0]) if values.size else 0.0,
             attention_weights=attention_np,
+            raw_probs_by_player=raw_probs_by_player,
         )
 
     def _choose_joint_policy_actions(
@@ -1688,6 +1698,7 @@ class JaxDevRuntime:
         probs = {**team_a_out.probs_by_player, **team_b_out.probs_by_player}
         if include_diagnostics:
             self._last_policy_probs = probs
+            self._last_raw_policy_probs = {**(team_a_out.raw_probs_by_player or {}), **(team_b_out.raw_probs_by_player or {})}
             team_a_attention = self._attention_payload_from_weights(team_a_out.attention_weights, True)
             team_b_attention = self._attention_payload_from_weights(team_b_out.attention_weights, False)
             if self._team_is_current_offense(True):
@@ -1701,6 +1712,7 @@ class JaxDevRuntime:
             self._last_attention_payload = offense_attention
         else:
             self._last_policy_probs = None
+            self._last_raw_policy_probs = None
             self._clear_attention_payload_cache()
         return full_actions, probs
 
@@ -4739,6 +4751,7 @@ class JaxDevRuntime:
             else:
                 probs = self._last_policy_probs
             state["policy_probabilities"] = {str(pid): values for pid, values in probs.items()}
+            state["raw_policy_probabilities"] = {str(pid): values for pid, values in (self._last_raw_policy_probs or {}).items()}
             selector_prefs = self._selector_preferences(game_state)
             if selector_prefs is not None:
                 state["selector_intent_preferences"] = selector_prefs

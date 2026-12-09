@@ -3,6 +3,8 @@ import {computed, onBeforeUnmount, ref, watch} from 'vue'
 import {api} from './api'
 import SeasonBoxScore from './SeasonBoxScore.vue'
 import SeasonSkillEffects from './SeasonSkillEffects.vue'
+import SeasonThreeFactors from './SeasonThreeFactors.vue'
+import SeasonScatter from './SeasonScatter.vue'
 import SeasonSortHeader from './SeasonSortHeader.vue'
 import {sortRows, toggleSort} from './seasonTableSort'
 const props = defineProps({leagueId: String, versions: {type:Array, default:()=>[]}, archived: Boolean})
@@ -116,8 +118,12 @@ onBeforeUnmount(()=>{generation++;clearInterval(timer)})
       <p v-else-if="!selected.ratings.available">{{selected.ratings.reason}}</p>
       <p v-else>Strength is opponent-adjusted net points per 100 possessions, centered on zero. {{selected.ratings.interval_reason || '95% intervals resample both games of each matchup together.'}}</p>
       <div class="season-table-scroll"><table class="season-table"><thead><tr><SeasonSortHeader v-for="[key,label] in standingsColumns" :key="key" :column="key" :label="label" :sort="standingsSort" :description="key==='interval' ? 'Sort by the lower bound of the 95% interval' : undefined" @sort="sortStandings" /></tr></thead><tbody><tr v-for="t in standings" :key="t.team_id"><td>{{t.rank || '—'}}</td><th>{{t.name}}</th><td>{{t.games}}</td><td>{{t.wins}}</td><td>{{t.losses}}</td><td>{{t.ties}}</td><td>{{format(t.win_percentage)}}</td><td>{{format(t.points_per_possession,3)}}</td><td>{{format(t.points_allowed_per_possession,3)}}</td><td>{{format(selected.ratings?.teams?.[t.team_id]?.rating)}}</td><td>{{format(selected.ratings?.teams?.[t.team_id]?.lower)}} – {{format(selected.ratings?.teams?.[t.team_id]?.upper)}}</td></tr></tbody></table></div>
+      <SeasonScatter :standings="selected.standings" :season-name="selected.name" />
+      <SeasonThreeFactors :report="selected.three_factors" />
       <SeasonSkillEffects v-if="selected.skill_ratings" :ratings="selected.skill_ratings" />
       <div v-else><p>Skill effects and player rankings are calculated automatically after all season games finish.</p><button v-if="selected.status==='completed'" :disabled="busy" @click="action('skill-ratings')">{{busy?'Calculating skill ratings…':'Calculate skill ratings'}}</button></div>
+      <SeasonSkillEffects v-if="selected.win_skill_ratings" :ratings="selected.win_skill_ratings" win-score />
+      <div v-else><p>Win-score skill effects are calculated automatically for new completed seasons.</p><button v-if="selected.status==='completed'" :disabled="busy" @click="action('skill-win-ratings')">{{busy?'Calculating win-score effects…':'Calculate win-score effects'}}</button></div>
       <h4>Box scores</h4><label class="toggle"><input v-model="perGame" type="checkbox" /> Per game (percentages always use total makes / attempts)</label><p>PER CON = perimeter contests; RIM CON = rim contests. Team points and turnovers include unattributed team events. Click column headers to sort; FG, 2PT, 3PT, and DUNK sort by shooting percentage. Click a player’s name to see their saved skills.</p>
       <details><summary>Team statistics</summary><SeasonBoxScore :rows="selected.standings" :per-game="perGame" /></details>
       <label>Player team<select aria-label="Player team" v-model="filterTeam"><option value="">All teams</option><option v-for="t in selected.league.rosters" :key="t.id" :value="t.id">{{t.name}}</option></select></label>

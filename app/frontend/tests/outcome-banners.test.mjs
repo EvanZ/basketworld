@@ -6,7 +6,7 @@ const source = await readFile(
   new URL('../src/utils/outcomeBanners.js', import.meta.url),
   'utf8',
 );
-const { defensiveLaneViolationBannerPayload, nonShotOutcomeBannerPayload } = await import(
+const { defensiveLaneViolationBannerPayload, nonShotOutcomeBannerPayload, reboundOutcomeBannerPayload } = await import(
   `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`,
 );
 
@@ -43,4 +43,18 @@ test('ordinary turnovers and check violations retain their labels', () => {
   assert.equal(nonShotOutcomeBannerPayload({ checks: [{ violation: true }] }).text, 'Check Violation');
   assert.equal(nonShotOutcomeBannerPayload({}), null);
   assert.equal(nonShotOutcomeBannerPayload(null), null);
+});
+
+test('steal banners retain the credited player for the 3D viewport', () => {
+  assert.equal(nonShotOutcomeBannerPayload({ turnovers: [{ reason: 'steal', stolen_by: 0 }] }).playerId, 0);
+  assert.equal(nonShotOutcomeBannerPayload({ turnovers: [{ reason: 'steal', stolen_by: 6 }] }).playerId, 6);
+  assert.equal(nonShotOutcomeBannerPayload({ turnovers: [{ reason: 'steal', stolen_by: -1 }] }).playerId, undefined);
+});
+
+test('rebound banners identify the recorded rebounder and team context', () => {
+  assert.deepEqual(reboundOutcomeBannerPayload({ rebound: { winner: 0, offensive: true } }),
+    { text: 'Offensive rebound', kind: 'rebound', made: false, reboundText: null, playerId: 0 });
+  assert.deepEqual(reboundOutcomeBannerPayload({ rebounds: [{ winner_player_id: 6, defensive: true }] }),
+    { text: 'Defensive rebound', kind: 'rebound', made: false, reboundText: null, playerId: 6 });
+  assert.equal(reboundOutcomeBannerPayload({}), null);
 });

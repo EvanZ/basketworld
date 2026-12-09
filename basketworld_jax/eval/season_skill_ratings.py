@@ -18,6 +18,8 @@ from basketworld_jax.leagues import canonical_bytes
 
 VERSION = 'season_skill_ridge_v1'
 FILENAME = 'skill_ratings_v1.json'
+WIN_FILENAME = 'skill_win_score_v1.json'
+WIN_VERSION = 'season_skill_win_score_ridge_v1'
 
 
 def default_settings(schedule):
@@ -91,8 +93,16 @@ def _digest(value):
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+def _matchup_outcome(a, b, outcome):
+    if outcome == 'win_score':
+        return 100 * ((1.0 if a['points'] > b['points'] else .5 if a['points'] == b['points'] else 0.0) - .5)
+    return 100 * (a['points'] / a['possessions'] - b['points'] / b['possessions'])
+
+
 @threadpool_limits.wrap(limits=1, user_api='blas')
-def calculate_skill_ratings(snapshot, schedule, results, settings=None, *, should_stop=lambda: False):
+def calculate_skill_ratings(snapshot, schedule, results, settings=None, *, should_stop=lambda: False, outcome='net_points'):
+    if outcome not in ('net_points', 'win_score'):
+        raise ValueError('Unsupported season skill outcome.')
     settings = dict(settings or default_settings(schedule))
     if settings['version'] != VERSION:
         raise ValueError('Unsupported season skill estimator.')
@@ -102,8 +112,10 @@ def calculate_skill_ratings(snapshot, schedule, results, settings=None, *, shoul
             or not 0 < settings['confidence_level'] < 1):
         raise ValueError('Invalid skill estimator settings.')
     results = sorted(results, key=lambda g: g['game_id'])
-    output = dict(available=False, estimator_version=VERSION, settings=settings,
-                  units='net points per 100 possessions above an average league player',
+    output = dict(available=False, estimator_version=WIN_VERSION if outcome == 'win_score' else VERSION, settings=settings,
+                  outcome=outcome,
+                  units=('win-score percentage points above an average league player' if outcome == 'win_score'
+                         else 'net points per 100 possessions above an average league player'),
                   provenance=dict(schedule_id=schedule['schedule_id'], league_sha256=_digest(snapshot),
                                   results_sha256=_digest(results)))
 
@@ -125,7 +137,7 @@ def calculate_skill_ratings(snapshot, schedule, results, settings=None, *, shoul
             return unavailable('Game team identities differ from the saved schedule.')
         if any(not np.isfinite(t['possessions']) or t['possessions'] <= 0 or not np.isfinite(t['points']) for t in (a,b)):
             return unavailable('A completed game has invalid points or possession denominators.')
-        y = 100*(a['points']/a['possessions']-b['points']/b['possessions'])
+        y = _matchup_outcome(a, b, outcome)
         i, j = lookup[a['team_id']], lookup[b['team_id']]
         sign = 1 if game['starting_team'] == 'team_a' else -1
         opening.append(y*sign)
@@ -190,7 +202,7 @@ def calculate_skill_ratings(snapshot, schedule, results, settings=None, *, shoul
         predicted_team = player_ratings.sum(axis=1)
         fit_residual = predicted_team[left]-predicted_team[right]-y
         output.update(available=True, selected_alpha=alpha,
-            design=dict(outcome='mean of two oriented net ratings per matchup', features='roster-mean skill differences',
+            design=dict(outcome=('mean of two oriented win scores minus 50 percentage points per matchup' if outcome == 'win_score' else 'mean of two oriented net ratings per matchup'), features='roster-mean skill differences',
                         objective='mean squared error + alpha * sum(standardized coefficients squared)',
                         coefficient_display='one player +1 league-player SD, teammates fixed',
                         player_formula='sum_k raw_coefficient_k * (skill_k - league_player_mean_k) / team_size'),
@@ -256,12 +268,14 @@ def calculate_skill_ratings(snapshot, schedule, results, settings=None, *, shoul
         return {**output, 'available':False, 'reason':f'Skill regression could not be estimated: {exc}', 'skills':{}, 'players':{}}
 
 
-def ensure_skill_ratings(directory, manifest, schedule, snapshot, results, *, should_stop=lambda: False):
+def ensure_skill_ratings(directory, manifest, schedule, snapshot, results, *, should_stop=lambda: False, outcome='net_points'):
     """Publish a separate immutable derived artifact, including for older seasons."""
-    path = Path(directory)/FILENAME
+    if outcome not in ('net_points', 'win_score'):
+        raise ValueError('Unsupported season skill outcome.')
+    path = Path(directory)/(WIN_FILENAME if outcome == 'win_score' else FILENAME)
     if path.exists():
         return json.loads(path.read_text())
-    output = calculate_skill_ratings(snapshot, schedule, results, manifest.get('skill_estimator'), should_stop=should_stop)
+    output = calculate_skill_ratings(snapshot, schedule, results, manifest.get('skill_estimator'), should_stop=should_stop, outcome=outcome)
     if output is None:
         return None
     from basketworld_jax.provenance import capture_source_provenance

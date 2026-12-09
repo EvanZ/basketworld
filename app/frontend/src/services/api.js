@@ -1057,6 +1057,15 @@ export function startSelfPlay(...args) { return trackGameRequest(startSelfPlayRe
 export async function waitForGameRequests() {
     while (pendingGameRequests.size) await Promise.allSettled([...pendingGameRequests]);
 }
+export async function getRecordedAttention(frameId) {
+    const response = await fetch(`${API_BASE_URL}/api/recorded_attention`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frame_id: frameId }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Could not inspect recorded attention');
+    return data.obs_tokens;
+}
 export async function editSituation(command, token = null, draft = null, frameId = null) {
     const response = await fetch(`${API_BASE_URL}/api/situation`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },

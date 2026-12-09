@@ -85,6 +85,16 @@ an unidentifiable fit leave ratings unavailable without discarding game records.
 
 ## Skill effects and player rankings
 
+The season results also show **Three factors**, calculated from completed game
+box scores without replaying games. This uses the skill-study OLS scenario
+method: own and opponent eFG%, turnover%, and offensive rebound% predict the
+game's point margin, and favorable one-standard-deviation changes are grouped
+into factor shares. The two games in each matchup stay together in a seeded
+80/20 training/validation split. Team-only turnovers are included. Free-throw
+rate is unavailable because the environment does not model fouls or free
+throws. Results are associations, not causal estimates. A complete season is
+required; older completed seasons are calculated from their existing results.
+
 New seasons automatically calculate a separate skill regression after all games
 finish. Existing completed seasons offer **Calculate skill ratings**. This reads
 saved results and skills; it does not replay games or require the checkpoint.
@@ -92,6 +102,17 @@ The **Skill effects and player ratings** section shows coefficients and 95%
 intervals. Click **Skill rating** or **League rank** in the player table to sort
 across all pages. Player cards show the rating, interval, rank, and per-skill
 contributions in both season and individual-game views.
+
+New seasons also calculate **Win-score skill effects**. This is a separate
+ridge regression on matchup win score (win = 100%, tie = 50%, loss = 0%),
+averaging the two oriented games in each matchup. Effects are percentage-point
+changes in win score for a one-player, one-league-standard-deviation skill
+improvement, holding teammates and the opposing roster fixed. The additive
+model is not constrained to predict between 0% and 100%; effects are
+associations, not causal claims. It uses the same team-held-out validation and
+team bootstrap as the net-points regression and stores a separate immutable
+`skill_win_score_v1.json` artifact. For an older completed season, use
+**Calculate win-score effects**; it uses saved games without replaying them.
 
 A player rating is predicted net points per 100 possessions above an average
 player in this saved league. A +2 rating means the additive model predicts a

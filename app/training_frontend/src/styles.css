@@ -181,6 +181,9 @@ label.toggle { display: flex; flex-direction: row; align-items: center; gap: 9px
 .sparkline-card-heading small { margin-top: 3px; color: #607796; font: 9px "SFMono-Regular", Consolas, monospace; }
 .sparkline-card-heading button { width: 22px; height: 22px; padding: 0; border: 0; color: #6f83a3; background: transparent; font-size: 19px; line-height: 1; }
 .sparkline-card-heading button:hover { color: #fda4af; }
+.chart-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.chart-download, .sparkline-card-heading .chart-download { width: auto; height: auto; border: 1px solid #31577e; border-radius: 5px; padding: 4px 6px; color: #bcecff; background: #102039; font: 10px sans-serif; line-height: 1.2; cursor: pointer; white-space: nowrap; }
+.chart-download:hover, .sparkline-card-heading .chart-download:hover { color: #fff; background: #1b405d; }
 .metric-value { color: #f4f8ff; font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; }
 .metric-value small { color: #7186a5; font-size: 10px; font-weight: 500; }
 .sparkline { width: 100%; height: 82px; overflow: visible; }

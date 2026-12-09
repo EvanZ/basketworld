@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { betaPercentile } from './physique.js';
 
 const GROUPS = [
   ['SCORING', [['layup', 'Layup'], ['dunk', 'Dunk'], ['three_pt', 'Three'], ['contested_shooting', 'Contested']]],
@@ -19,7 +20,18 @@ export function skillBoardValues(state, id, names = {}, numbers = {}) {
       const enabled = dist?.enabled !== false;
       const z = enabled && finite(value) && dist?.type === 'normal' && finite(dist.mean) && finite(dist.std) && Number(dist.std) > 0
         ? (Number(value) - Number(dist.mean)) / Number(dist.std) : null;
+      let percentile = null;
+      if (enabled && finite(value) && dist?.type === 'rim_beta'
+          && finite(dist.alpha) && Number(dist.alpha) > 0 && finite(dist.beta) && Number(dist.beta) > 0
+          && finite(dist.maximum) && Number(dist.maximum) > 0 && Number(dist.maximum) <= 1
+          && finite(dist.reference) && Number(dist.reference) > 0 && Number(dist.reference) < 1) {
+        const reference = Number(dist.reference);
+        const logit = Number(value) + Math.log(reference / (1 - reference));
+        const probability = 1 / (1 + Math.exp(-logit));
+        percentile = betaPercentile(probability / Number(dist.maximum), Number(dist.alpha), Number(dist.beta));
+      }
       return { key, label, value: finite(value) && enabled ? Number(value) : null, z,
+        percentile,
         fixed: dist?.type === 'normal' && finite(dist.std) && Number(dist.std) === 0,
         pct: ['layup', 'dunk', 'three_pt'].includes(key), mean: dist?.type === 'normal' && finite(dist.mean) ? Number(dist.mean) : null };
     }) })) };
@@ -58,9 +70,10 @@ export function updateSkillBoard(board, state, id, names, numbers) {
     c.fillStyle = '#71c3dc'; c.font = 'bold 29px sans-serif'; c.fillText(group.title, 32, y); y += 33;
     for (const row of group.rows) {
       c.font = '30px sans-serif'; c.fillStyle = '#e4edf1'; c.fillText(row.label, 40, y, 350);
-      if (row.z !== null) {
+      if (row.z !== null || row.percentile !== null) {
         c.fillStyle = '#273c48'; c.fillRect(405, y - 7, 370, 14);
-        const end = 590 + Math.max(-1, Math.min(1, row.z / 3)) * 185; c.fillStyle = '#4bbce7'; c.fillRect(Math.min(590, end), y - 7, Math.abs(end - 590), 14);
+        const relative = row.percentile !== null ? 2 * row.percentile - 1 : row.z / 3;
+        const end = 590 + Math.max(-1, Math.min(1, relative)) * 185; c.fillStyle = '#4bbce7'; c.fillRect(Math.min(590, end), y - 7, Math.abs(end - 590), 14);
         c.fillStyle = '#d8e4e9'; c.fillRect(588, y - 12, 3, 24);
       } else if (row.fixed && row.mean !== null) {
         c.fillStyle = '#9bb3c1'; c.font = '24px sans-serif';
@@ -71,7 +84,7 @@ export function updateSkillBoard(board, state, id, names, numbers) {
     }
     y += 9;
   }
-  c.fillStyle = '#9bb3c1'; c.font = '25px sans-serif'; c.fillText('Center: configured mean  ·  ends: ±3 standard deviations', 32, 990, 960);
+  c.fillStyle = '#9bb3c1'; c.font = '22px sans-serif'; c.fillText('Center: mean, ends: ±3 SD · Rim: percentile (center = median)', 32, 990, 960);
   board.texture.needsUpdate = true;
   if (board.backTexture) board.backTexture.needsUpdate = true;
 }

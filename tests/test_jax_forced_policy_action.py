@@ -56,5 +56,16 @@ def test_real_autoregressive_network_preserves_unforced_decode():
     actual_actions, actual_probs = jax.jit(lambda: evaluator._team(state,0,key,-1))()
     np.testing.assert_array_equal(actual_actions, expected['sampled_actions'][0])
     np.testing.assert_allclose(actual_probs, expected['probs'][0], atol=1e-6)
+    # Court values put each player first, independently of the sampled order.
+    from basketworld_jax.inference.policy import JAXInferenceModel
+    runner = JAXInferenceModel._build_player_first_runner(SimpleNamespace(jax=jax, jnp=jnp, spec=spec))
+    player_first = np.asarray(runner(raw.params, obs, mask, context))
+    for player in range(3):
+        order = jnp.asarray([[(player + i) % 3 for i in range(3)]])
+        direct = ac.run_actor_critic(raw.params, obs, mask, spec, key, jax, jnp,
+            intent_context=context, ball_holder=state.ball_holder,
+            controlled_player_ids=static.offense_ids, action_order=order,
+            generate_deterministic_actions=False)
+        np.testing.assert_allclose(player_first[player], np.asarray(direct['probs'][0, player]), atol=1e-6)
     forced_actions,_ = jax.jit(lambda: evaluator._team(state,0,key,evaluator.actions[-1]))()
     assert int(forced_actions[0]) == evaluator.actions[-1]

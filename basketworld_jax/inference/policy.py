@@ -202,6 +202,7 @@ class JAXInferenceModel:
         self._last_team_outputs: dict[str, Any] | None = None
         self._masked_runner = self._build_masked_runner()
         self._autoregressive_runner = self._build_autoregressive_runner()
+        self._player_first_runner = self._build_player_first_runner()
         self._selector_runner = self._build_selector_runner()
 
     def _build_masked_runner(self):
@@ -253,6 +254,23 @@ class JAXInferenceModel:
                 controlled_player_ids=team_ids,
             )
 
+        return _runner
+
+    def _build_player_first_runner(self):
+        """Each player's legal distribution with that player decoded first."""
+        @self.jax.jit
+        def _runner(params, flat_obs, team_action_mask, intent_context):
+            n = int(self.spec.training_player_count)
+            # Rotate the order so each batch row puts a different player first.
+            order = (self.jnp.arange(n)[:, None] + self.jnp.arange(n)[None, :]) % n
+            obs = self.jnp.repeat(flat_obs, n, axis=0)
+            mask = self.jnp.repeat(team_action_mask, n, axis=0)
+            context = self.jax.tree_util.tree_map(lambda x: self.jnp.repeat(x, n, axis=0), intent_context)
+            out = actor_critic_forward(params, obs, self.spec, self.jnp,
+                intent_context=context, action_order=order,
+                teacher_actions=self.jnp.zeros((n, n), dtype=self.jnp.int32))
+            probs = apply_action_mask(out["flat_policy_logits"], mask, self.spec, self.jax, self.jnp)["probs"]
+            return probs[self.jnp.arange(n), self.jnp.arange(n)]
         return _runner
 
     def _build_selector_runner(self):

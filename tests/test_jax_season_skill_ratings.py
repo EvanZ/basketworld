@@ -4,7 +4,7 @@ import json
 import numpy as np
 import pytest
 
-from basketworld_jax.eval.season_skill_ratings import calculate_skill_ratings, default_settings
+from basketworld_jax.eval.season_skill_ratings import calculate_skill_ratings, default_settings, _matchup_outcome
 from basketworld_jax.eval.season_schedule import build_season_schedule
 from tests.test_jax_season_foundations import snapshot, game_result
 
@@ -26,6 +26,34 @@ def sample(size=4, count=32):
         results.append(result)
     settings = {**default_settings(schedule), 'bootstrap_samples':40, 'alphas':[1e-10]}
     return league,schedule,results,settings,raw
+
+
+def test_win_score_outcome_counts_ties_as_half_and_ignores_margin():
+    a = {'points': 20, 'possessions': 10}
+    b = {'points': 19, 'possessions': 12}
+    assert _matchup_outcome(a, b, 'win_score') == 50
+    assert _matchup_outcome(b, a, 'win_score') == -50
+    assert _matchup_outcome(a, {**b, 'points': 20}, 'win_score') == 0
+    assert _matchup_outcome({**a, 'points': 100}, b, 'win_score') == 50
+
+
+def test_win_score_regression_is_separate_deterministic_and_orientation_invariant():
+    league, schedule, results, settings, _ = sample()
+    result = calculate_skill_ratings(league, schedule, results, settings, outcome='win_score')
+    assert result['available'], result
+    assert result['outcome'] == 'win_score'
+    assert result['estimator_version'] == 'season_skill_win_score_ridge_v1'
+    assert 'win-score percentage points' in result['units']
+    assert result == calculate_skill_ratings(league, schedule, list(reversed(results)), settings, outcome='win_score')
+    swapped = deepcopy(schedule); swapped_results = deepcopy(results)
+    for game in swapped['games']:
+        game['team_a_id'], game['team_b_id'] = game['team_b_id'], game['team_a_id']
+        game['starting_team'] = 'team_b' if game['starting_team'] == 'team_a' else 'team_a'
+    for game in swapped_results: game['teams'].reverse()
+    swapped_report = calculate_skill_ratings(league, swapped, swapped_results, settings, outcome='win_score')
+    assert swapped_report['skills'] == result['skills']
+    assert swapped_report['players'] == result['players']
+    json.dumps(result, allow_nan=False)
 
 
 @pytest.mark.parametrize('size',[3,4,5])

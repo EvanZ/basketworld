@@ -5,6 +5,7 @@ import { bodyMeasurements, BODY_UNIT } from './physique.js';
 import { paintPolicyOverlay } from './policyOverlay.js';
 import { basketClockValues, paintBasketClock, backboardShotEstimate, paintBackboardEstimate } from './basketClock.js';
 import { createJumbotron, updateJumbotron } from './jumbotron.js';
+import { createCourtScoreboard, updateCourtScoreboard } from './courtScoreboard.js';
 import { createBasketNet, updateBasketNet } from './basketNet.js';
 import { bodyGeometry, BODY_GEOMETRY_VERSION, WAIST_PROFILE } from './bodyGeometry.js';
 import { createHand, poseHand, orientHand } from './handRig.js';
@@ -188,10 +189,16 @@ export class CourtScene {
     const ctx = canvas.getContext('2d');
     if (background) { ctx.fillStyle = background; ctx.beginPath(); ctx.roundRect(0, 0, 512, 128, 24); ctx.fill(); }
     ctx.fillStyle = '#fff9e8'; ctx.font = 'bold 54px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 4; ctx.lineJoin = 'round';
+    ctx.strokeText(String(text), 256, 68, 490);
     ctx.fillText(String(text), 256, 68, 490);
     const texture = new THREE.CanvasTexture(canvas); texture.colorSpace = THREE.SRGBColorSpace;
-    const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false }));
-    label.position.set(...position); label.scale.set(...size); parent.add(label); return label;
+    texture.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+    const label = new THREE.Mesh(new THREE.PlaneGeometry(size[0], size[1]),
+      new THREE.MeshBasicMaterial({ map: texture, transparent: true, opacity: .7, depthWrite: false, toneMapped: false }));
+    label.position.set(...position); label.rotation.set(-Math.PI / 2, Math.PI, 0, 'YXZ');
+    label.renderOrder = 5; label.raycast = () => {};
+    parent.add(label); return label;
   }
   line(points, parent, color = '#fff1cd', opacity = 1) {
     const geometry = new THREE.BufferGeometry().setFromPoints(points.map(v3));
@@ -214,7 +221,7 @@ export class CourtScene {
     this.playerNames = names;
     this.physiques = physiques;
     const state = plan.state;
-    const layoutKey = JSON.stringify(['court-skill-board-v14', state.court_width, state.court_height, state.basket_position, state.three_point_distance, state.three_point_short_distance]);
+    const layoutKey = JSON.stringify(['court-skill-board-v15', state.court_width, state.court_height, state.basket_position, state.three_point_distance, state.three_point_short_distance]);
     this.playerNumbers = numbers;
     if (layoutKey !== this.layoutKey) { this.layoutKey = layoutKey; this.createCourt(state); }
     const teamA = new Set(state.playable_user_ids || state.user_player_ids || state.team_a_ids || state.offense_ids || []);
@@ -257,6 +264,8 @@ export class CourtScene {
     const width = maxX - minX, depth = maxZ - minZ;
     this.center = [(minX + maxX) / 2, 0, (minZ + maxZ) / 2]; this.span = Math.max(width, depth);
     this.bounds = { minX, maxX, minZ, maxZ };
+    this.courtScoreboard = createCourtScoreboard(maxX - .65, this.center[2]);
+    this.court.add(this.courtScoreboard.mesh);
     this.skillBoard = createSkillBoard(minX - .25, axial(state.basket_position || [0, 0])[2] + 2.3);
     this.skillBoard.mesh.rotation.y = Math.PI / 2;
     this.skillBoard.roll.rotation.y = Math.PI / 2;
@@ -541,7 +550,7 @@ export class CourtScene {
     uv.needsUpdate = true;
     const jerseyMap = new THREE.CanvasTexture(jerseyCanvas); jerseyMap.colorSpace = THREE.SRGBColorSpace;
     torso.material = this.litMaterial({ map: jerseyMap, roughness: .75 });
-    const label = this.label(`${name.toUpperCase()}  ${number}`, root, [0, d.height + .3, 0], [1.56, .39, 1], '#132932e8');
+    const label = this.label(`${name.toUpperCase()}  ${number}`, root, [0, .06, -.53], [1.55, .40, 1]);
     const ring = new THREE.Mesh(new THREE.RingGeometry(.28, .34, 24), new THREE.MeshBasicMaterial({ color: colors[team], side: THREE.DoubleSide })); ring.rotation.x = -Math.PI / 2; ring.position.y = .055; root.add(ring);
     // A soft contact shadow also keeps figures grounded on CPU WebGL, where
     // rendering a full dynamic shadow map every frame is too expensive.
@@ -632,6 +641,10 @@ export class CourtScene {
     this.updateBackboardEstimate();
     this.showJumbotron = jumbotron;
     if (this.jumbotron) updateJumbotron(this.jumbotron, this.plan.state, this.playerNames);
+    if (this.courtScoreboard) {
+      this.courtScoreboard.mesh.visible = this.courtScoreVisible === true;
+      if (this.courtScoreVisible) updateCourtScoreboard(this.courtScoreboard, this.plan.state);
+    }
     const frame = applyGuarding(applyDribble(blendInterruptedFrame(sampleTransition(this.plan, progress, this.physiques), origin, origin ? sampleTransition(this.plan, 0, this.physiques) : null), this.plan, timeMs, this.physiques), this.plan, timeMs);
     this.updateReferee(frame);
     this.updateBasketFlash(frame.basketFlash);
@@ -672,6 +685,8 @@ export class CourtScene {
       p.shadow.scale.setScalar(1 + pose.jump * .25);
       p.head.rotation.y = pose.headYaw;
       p.label.visible = names;
+      p.label.position.set(-Math.sin(pose.facing) * .53, .06, -Math.cos(pose.facing) * .53);
+      p.label.rotation.set(-Math.PI / 2, pose.facing + Math.PI, 0, 'YXZ');
       p.ring.scale.setScalar(i === activePlayerId ? 1.3 : 1);
       p.ring.userData.teamColor ??= p.ring.material.color.getHex();
       p.ring.material.color.set(this.situationEditing && i === activePlayerId ? '#ffdd44' : p.ring.userData.teamColor);
@@ -695,8 +710,9 @@ export class CourtScene {
         const resting = new THREE.Vector3(sign * (d.shoulderWidth / 2 + .06), d.shoulderHeight - d.palmReach * .92, .1 - stride * .12);
         const spread = new THREE.Vector3(sign * (d.shoulderWidth / 2 + d.palmReach * .94), d.shoulderHeight - d.palmReach * .08, .12);
         const raised = new THREE.Vector3(sign * (d.shoulderWidth / 2 + d.palmReach * .18), d.shoulderHeight + d.palmReach * .96, .12);
-        handTargets[side] = resting.lerp(spread, pose.guard || 0).lerp(raised, pose.contest || 0);
-        this.handTo(p, side, handTargets[side], { openness: Math.max(pose.guard || 0, pose.contest || 0) });
+        const contest = Math.max(pose.contest || 0, pose.contestArms?.[side] || 0);
+        handTargets[side] = resting.lerp(spread, pose.guard || 0).lerp(raised, contest);
+        this.handTo(p, side, handTargets[side], { openness: Math.max(pose.guard || 0, contest) });
       }
       p.root.updateMatrixWorld(true);
       const localBall = p.body.worldToLocal(v3(frame.ball));
@@ -705,15 +721,16 @@ export class CourtScene {
         if (pose.gesture === 'layup') {
           const basket = p.body.worldToLocal(v3(this.plan.basket)); hands = [basket.x < 0 ? 0 : 1];
         }
-        if (pose.gesture === 'block') hands = [localBall.x < 0 ? 0 : 1];
+        if (pose.gesture === 'block' || pose.gesture === 'steal') hands = [localBall.x < 0 ? 0 : 1];
         for (const hand of hands) {
           let target;
-          if (['pass', 'catch'].includes(pose.gesture)) target = new THREE.Vector3((hand ? 1 : -1) * d.shoulderWidth * .25, d.chestHeight, d.forwardReach);
+          if (pose.gesture === 'steal') target = localBall.clone();
+          else if (['pass', 'catch'].includes(pose.gesture)) target = new THREE.Vector3((hand ? 1 : -1) * d.shoulderWidth * .25, d.chestHeight, d.forwardReach);
           else target = new THREE.Vector3((hand ? 1 : -1) * d.shoulderWidth * .3, d.raisedHeight, .12);
           const nearBall = localBall.distanceTo(p.arms[hand].shoulder) < d.palmReach + .14;
           const touchingBall = nearBall && (pose.gesture !== 'jump' || progress < .25);
           if (touchingBall) target.copy(localBall).add(new THREE.Vector3(hand ? .13 : -.13, 0, 0));
-          this.handTo(p, hand, target, { style: touchingBall && pose.gesture !== 'block' ? 'grip' : 'open', palmTarget: localBall });
+          this.handTo(p, hand, target, { style: touchingBall && !['block', 'steal'].includes(pose.gesture) ? 'grip' : 'open', palmTarget: localBall });
         }
       } else if (frame.attachment === i) {
         // The hand follows the top of the bounce and releases the ball below
@@ -763,7 +780,10 @@ export class CourtScene {
     if (this.disposed) return;
     const rect = this.canvas.getBoundingClientRect(); if (!rect.width || !rect.height) return;
     const aspect = rect.width / rect.height;
-    const half = this.framing ? Math.max(this.framing[1], this.framing[0] / aspect) : 10;
+    // Give taller viewports a closer default framing while preserving the
+    // user's camera angle, pan, and zoom. Very wide layouts keep their fit.
+    const fill = Math.max(.88, Math.min(1, aspect / 1.5));
+    const half = (this.framing ? Math.max(this.framing[1], this.framing[0] / aspect) : 10) * fill;
     Object.assign(this.camera, { left: -half * aspect, right: half * aspect, top: half, bottom: -half });
     this.renderer.setSize(rect.width, rect.height, false); this.camera.updateProjectionMatrix(); this.render();
   }

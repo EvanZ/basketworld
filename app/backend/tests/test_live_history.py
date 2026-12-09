@@ -6,7 +6,7 @@ from app.backend.tests.test_jax_dev_runtime import _make_runtime
 from app.backend.tests.test_situations import assert_state_equal, draft_from
 from app.backend.state import GameState
 from app.backend.schemas import ActionRequest, StartSelfPlayRequest, SituationAnalysisRequest
-from app.backend.situations import situation_command, situation_status
+from app.backend.situations import situation_command, situation_status, recorded_attention
 from app.backend.situation_analysis import capture
 
 
@@ -48,6 +48,22 @@ def test_recorded_frames_restore_exact_state_without_changing_original_future(ru
         assert len({frame['situation_frame_id'] for frame in recording}) == 3
         records = runtime._live_history['frames']
         assert records[first_id]['logs']['episode_states'][0] is records[middle_id]['logs']['episode_states'][0]
+
+        # Read-only diagnostics restore the endpoint and retain the original
+        # append-only lists used by every historical snapshot.
+        original_list = game.episode_states
+        was_active = game.self_play_active
+        kernel = runtime._step_batch_runner
+        kernel_ready = runtime._fast_kernel_ready
+        kernel_generation = runtime._fast_kernel_generation
+        tokens = recorded_attention(runtime, game, middle_id)
+        assert tokens is not None and 'attention' in tokens
+        assert_state_equal(runtime.state, endpoint['state'])
+        np.testing.assert_array_equal(runtime._rng_key, endpoint['rng_key'])
+        assert game.episode_states is original_list and game.self_play_active == was_active
+        assert runtime._step_batch_runner is kernel and runtime._fast_kernel_ready == kernel_ready
+        assert runtime._fast_kernel_generation == kernel_generation
+        assert runtime._live_history['frames'][first_id]['logs']['episode_states'][0] is original_list
 
         # Pause/resume must retain the recording, rather than starting it over.
         resumed = runtime.start_self_play(StartSelfPlayRequest(fast_mode=fast), game)

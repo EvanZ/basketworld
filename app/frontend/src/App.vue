@@ -5,7 +5,7 @@ import GameSetup from './components/GameSetup.vue';
 import GameBoard from './components/GameBoard.vue';
 import SituationPanel from './components/SituationPanel.vue';
 import SituationAnalysis from './components/SituationAnalysis.vue';
-import { editSituation, setSituationToken, waitForGameRequests } from './services/api';
+import { editSituation, setSituationToken, waitForGameRequests, getRecordedAttention } from './services/api';
 import PlayerControls from './components/PlayerControls.vue';
 import LiveBoxScore from './components/LiveBoxScore.vue';
 import TrainingLeagueRosters from './components/TrainingLeagueRosters.vue';
@@ -750,6 +750,16 @@ const currentStepIndex = ref(0);
 const isManualStepping = ref(false);
 const liveReplay = ref(false), transportBusy = ref(false);
 const transportPlaying = computed(() => isSelfPlaying.value || selfPlayStarting.value || (isReplaying.value && !isReplayPaused.value));
+const recordedAttention = ref(null);
+let attentionRequestVersion = 0, attentionTimer = null;
+const controlsGameState = computed(() => {
+  if (situationPreview.value) return situationPreview.value;
+  const state = gameState.value;
+  if (!state?.fast_mode) return state;
+  return { ...state, obs_tokens: recordedAttention.value?.frameId === state.situation_frame_id
+    && !transportPlaying.value ? recordedAttention.value.tokens : null };
+});
+
 const canTransportBack = computed(() => (isManualStepping.value || isReplaying.value)
   ? currentStepIndex.value > 0 : gameHistory.value.length > 1);
 const canTransportForward = computed(() => (isManualStepping.value || isReplaying.value)
@@ -793,6 +803,7 @@ function jumpToTimelineEvent(index) {
 const controlsKey = ref(0);
 const controlsRef = ref(null);
 const tabsMountEl = ref(null);
+const attentionMountEl = ref(null);
 const gameBoardRef = ref(null);
 const phiRef = vueRef(null);
 
@@ -827,6 +838,24 @@ const lastMctsResults = ref(null);
 const persistUseMcts = ref(false);
 const isMctsStepRunning = ref(false);
 const isStepRunning = ref(false);
+watch([gameState, transportPlaying, isStepRunning, situationDraft, situationBusy], () => {
+  const version = ++attentionRequestVersion;
+  clearTimeout(attentionTimer);
+  recordedAttention.value = null;
+  const state = gameState.value, session = gameSessionId;
+  if (!state?.fast_mode || !state.situation_frame_id || transportPlaying.value || isStepRunning.value || situationDraft.value || situationBusy.value) return;
+  const frameId = state.situation_frame_id;
+  attentionTimer = setTimeout(async () => {
+    try {
+      await waitForGameRequests();
+      if (version !== attentionRequestVersion || session !== gameSessionId) return;
+      const tokens = await getRecordedAttention(frameId);
+      if (version === attentionRequestVersion && session === gameSessionId && !transportPlaying.value && gameState.value?.situation_frame_id === frameId) {
+        recordedAttention.value = { frameId, tokens };
+      }
+    } catch (err) { console.warn('[App] Recorded attention unavailable:', err); }
+  }, 150);
+});
 const isBallHolderUpdating = ref(false);
 let moveNoteCounter = 0;
 
@@ -1476,7 +1505,7 @@ const boardRenderKey = computed(() => {
   ].join('-');
 });
 const boardPolicyProbabilities = computed(() =>
-  situationDraft.value ? situationDiagnostics.value?.policy_probabilities || null : (isPlaybookBoardPreviewActive.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value) ? null : policyProbs.value
+  situationDraft.value ? situationDiagnostics.value?.raw_policy_probabilities || null : (isPlaybookBoardPreviewActive.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value) ? null : gameState.value?.raw_policy_probabilities || null
 );
 const boardSelectedActionsDisplay = computed(() =>
   (isPlaybookBoardPreviewActive.value || isTemplatePlacementMode.value || isPassLabPlacementMode.value) ? {} : visibleBoardSelectedActions.value
@@ -4439,6 +4468,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   situationPreviewDisposed = true;
   clearTimeout(situationPreviewTimer);
+  clearTimeout(attentionTimer);
+  attentionRequestVersion++;
   stopSelfPlay();
   stopFastSelfPlayStatusPolling();
   stopEvaluationProgressPolling();
@@ -4672,11 +4703,21 @@ onBeforeUnmount(() => {
               @step="handleActionsSubmitted({})" @play="handleSelfPlayButton" @pause="stopSelfPlay" />
           </template>
         </GameBoard>
+        <KeyboardLegend />
         <SituationAnalysis :state="gameState" :draft="situationDraft" :selected="situationSelected"
           :token="situationSession.token" :active="situationActive"
           :names="playerDisplayNames" :numbers="playerJerseyNumbers"
           :player-deterministic="playerDeterministic" :opponent-deterministic="opponentDeterministic"
           :disabled="situationBusy || situationUpdating || isStepRunning || isSelfPlaying || selfPlayStarting || isLoading || isPolicySwapping" />
+        <div class="game-details-row">
+          <LiveBoxScore
+            v-if="gameState?.enable_multi_possession && gameState?.box_score"
+            :box-score="gameState.box_score"
+            :player-display-names="playerDisplayNames"
+            :player-jersey-numbers="playerJerseyNumbers"
+          />
+          <div id="dev-attention-panel" ref="attentionMountEl" class="attention-panel"></div>
+        </div>
         <AssistSankey
           v-if="!isBoardEditingMode && hasAssistSankeyData && !isPlaybookBoardPreviewActive"
           :links="assistSankeyLinks"
@@ -4688,7 +4729,7 @@ onBeforeUnmount(() => {
       <div class="controls-area">
         <PlayerControls 
             :key="controlsKey"
-            :game-state="situationPreview || gameState"
+            :game-state="controlsGameState"
             v-model:activePlayerId="activePlayerId"
             :disabled="situationBusy || !!situationDraft"
             :is-replaying="isReplaying"
@@ -4722,6 +4763,7 @@ onBeforeUnmount(() => {
           :player-jersey-numbers="playerJerseyNumbers"
           :tabs-mount-el="tabsMountEl"
           :tabs-mount-selector="'#dev-bottom-tabs'"
+          :attention-mount-el="attentionMountEl"
           @actions-submitted="handleActionsSubmitted" 
           @move-recorded="handleMoveRecorded"
           @ball-holder-updating="isBallHolderUpdating = $event"
@@ -4832,12 +4874,6 @@ onBeforeUnmount(() => {
             <span class="turn-self-play-speed-value">{{ Math.round(selfPlayStepIntervalMs) }} ms per step</span>
           </label>
         </div>
-        <LiveBoxScore
-          v-if="gameState?.enable_multi_possession && gameState?.box_score"
-          :box-score="gameState.box_score"
-          :player-display-names="playerDisplayNames"
-          :player-jersey-numbers="playerJerseyNumbers"
-        />
         <div
           v-if="selfPlayStarting"
           class="self-play-loading"
@@ -5021,7 +5057,6 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <KeyboardLegend />
         <PlayByPlayPanel :rows="devPlayByPlay" :game-state="gameState" />
 
       </div>
@@ -5197,6 +5232,17 @@ main {
   flex-direction: column;
   gap: 1.5rem;
 }
+
+.game-details-row {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  align-items: start;
+  gap: 1rem;
+  min-width: 0;
+}
+.game-details-row > * { min-width: 0; }
+.attention-panel { min-width: 0; container-type: inline-size; border: 1px solid var(--app-panel-border); padding: 0.75rem; }
 
 .top-row {
   order: 1;
