@@ -6,6 +6,8 @@ BasketWorld is a JAX half-court basketball environment for self-play reinforceme
 
 [![Watch BasketWorld in action](https://img.youtube.com/vi/AiO0rqOpgHI/hqdefault.jpg)](https://youtu.be/AiO0rqOpgHI)
 
+*Click the thumbnail to watch the video on YouTube.*
+
 ![Sample episode](docs/assets/episode_20260523_205602_made_unassisted_dunk.gif)
 ![Self play example](docs/assets/shot_chart_example.png)
 
