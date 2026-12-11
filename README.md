@@ -2,6 +2,10 @@
 
 BasketWorld is a JAX half-court basketball environment for self-play reinforcement learning. The supported stack uses a batched JAX environment, Flax actor-critic models, an explicit PPO loop, Optax updates, Orbax checkpoints, and MLflow experiment tracking. The FastAPI and Vue applications use the same JAX runtime for evaluation, analysis, self-play, and interactive games.
 
+![BasketWorld's 3D court showing a situation with player skills and policy annotations](docs/assets/basketworld-3d-situation.png)
+
+[![Watch BasketWorld in action](https://img.youtube.com/vi/AiO0rqOpgHI/hqdefault.jpg)](https://youtu.be/AiO0rqOpgHI)
+
 ![Sample episode](docs/assets/episode_20260523_205602_made_unassisted_dunk.gif)
 ![Self play example](docs/assets/shot_chart_example.png)
 

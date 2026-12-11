@@ -16,6 +16,7 @@ mlflow.db-journal
 # images
 images/
 *.png
+!docs/assets/basketworld-3d-situation.png
 *.jpg
 *.jpeg
 *.bmp
