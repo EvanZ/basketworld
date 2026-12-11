@@ -119,6 +119,7 @@ onBeforeUnmount(() => { disposed = true; generation++; clearTimeout(timer); });
         <label :title="reportHelp.seed">Seed <input v-model.number="seed" type="number" min="0" max="4294967295" :disabled="running || busy"></label>
         <button :disabled="disabled || running || busy || selected == null || !Number.isInteger(budget) || budget < 1 || budget > 10000" @click="start">Compare actions</button>
       </div>
+      <p v-if="active && draft">Comparison uses the current draft. You do not need to click Apply first.</p>
       <div class="analysis-controls">
         <label title="Reopen a locally saved comparison with its captured state, policies, settings, and results. It may describe a different situation from the current board.">Saved analyses <select v-model="selectedSaved" :disabled="running" @change="openSaved">
           <option value="">Select an analysis</option>
@@ -136,7 +137,7 @@ onBeforeUnmount(() => { disposed = true; generation++; clearTimeout(timer); });
         <p v-if="stale" class="stale" role="status">Saved/captured situation — these results do not describe the current board.</p>
         <p v-if="job.error" role="alert">{{ job.error }}</p>
         <p><span :title="reportHelp.modes">{{ teamName(0) }}: {{ meta.action_modes?.[0] }} · {{ teamName(1) }}: {{ meta.action_modes?.[1] }}</span> · <span :title="reportHelp.budget">{{ meta.rollouts_per_action }} rollouts per action</span> · <span :title="reportHelp.seed">seed {{ meta.seed }}</span></p>
-        <p v-if="job.result">Values are points scored minus conceded by {{ teamName(job.result.selected_team) }} through the current possession. Brackets show 95% confidence intervals. Advantage is relative to the policy reference.</p>
+        <p v-if="job.result">Values are points scored minus conceded by {{ teamName(job.result.selected_team) }} through the current possession. Brackets show 95% confidence intervals. Advantage is relative to the policy reference. Directions use north toward the basket.</p>
         <p v-if="rows.some(r => r.truncated)">Some rollouts hit the step limit. Estimates use only seed indices completed for every action; see paired sample counts.</p>
         <p v-if="job.result && !job.result.policy_probability_method">This older report has one policy evaluation; its Rollout % is not a context average and Raw % was not saved.</p>
         <div v-if="rows.length" class="analysis-scroll">
@@ -144,7 +145,7 @@ onBeforeUnmount(() => { disposed = true; generation++; clearTimeout(timer); });
           <table><thead><tr><th v-for="[key, label] in columns" :key="key" :title="reportHelp[key]" :aria-sort="sortKey === key ? (descending ? 'descending' : 'ascending') : 'none'"><button :title="reportHelp[key]" @click="sort(key)">{{ label }} {{ sortKey === key ? (descending ? '↓' : '↑') : '' }}</button></th></tr></thead>
             <tbody><template v-for="row in rows" :key="row.action">
               <tr class="action-row" @click="expanded = expanded === row.action ? null : row.action">
-                <td :title="reportHelp.label"><button :aria-expanded="expanded === row.action" :title="expanded === row.action ? 'Hide box scores' : 'Show box scores'" @click.stop="expanded = expanded === row.action ? null : row.action"><span class="expand-arrow" aria-hidden="true">{{ expanded === row.action ? '▼' : '▶' }}</span>{{ row.label }}</button><small v-if="row.reference" :title="reportHelp.reference"> Policy reference</small></td>
+                <td :title="reportHelp.label"><button :aria-expanded="expanded === row.action" :title="expanded === row.action ? 'Hide box scores' : 'Show box scores'" @click.stop="expanded = expanded === row.action ? null : row.action"><span class="expand-arrow" aria-hidden="true">{{ expanded === row.action ? '▼' : '▶' }}</span>{{ row.action >= 1 && row.action <= 6 ? `Move ${['S', 'SE', 'NE', 'N', 'NW', 'SW'][row.action - 1]}` : row.action >= 8 && row.action <= 13 && !row.label.startsWith('Pass to ') ? `Pass ${['S', 'SE', 'NE', 'N', 'NW', 'SW'][row.action - 8]}` : row.label }}</button><small v-if="row.reference" :title="reportHelp.reference"> Policy reference</small></td>
                 <td :title="reportHelp.raw_probability">{{ row.raw_probability == null ? '—' : formatPolicyPercent(row.raw_probability) }}</td>
                 <td :title="`${reportHelp.policy_probability} Probability: ${row.policy_probability ?? 'unavailable'}.`">{{ formatPolicyPercent(row.policy_probability) }}</td>
                 <td :title="reportHelp.mean">{{ number(row.mean) }}<small :title="intervalHelp">{{ ci(row.ci) }}</small></td>

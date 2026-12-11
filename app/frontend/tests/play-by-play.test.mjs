@@ -123,3 +123,26 @@ test('blocks identify the shooter and blocker with shot type, distance and clock
   assert.equal(rows[0].clock, '2:03');
   assert.match(rows[0].event, /Dunk by #0 from 0 hexes: blocked by #3/);
 });
+
+test('rebounds use the winning player and stable team, after the missed shot', () => {
+  const result = {
+    shots: { 0: { distance: 1, success: false } },
+    rebounds: [{ attempt: true, winner: 2, defensive: true, offensive: false }],
+  };
+  result.rebound = result.rebounds[0]; // Current backend also supplies this alias.
+  const state = step(result, { offense_ids: [2, 3], defense_ids: [0, 1],
+    league_rosters: { teams: { team_b: { name: 'Austin Comets' } },
+      players: { 2: { name: 'Pat Fox', jersey_number: 42 } } } });
+  const events = playByPlayForStep(state, initial);
+  assert.deepEqual(events.map(e => e.kind), ['shot', 'rebound']);
+  assert.equal(events[1].event, 'Defensive rebound by #42 Pat Fox.');
+  assert.equal(events[1].team, 'Austin Comets');
+  assert.equal(events[1].clock, '4:59');
+  assert.deepEqual(buildPlayByPlay([initial, state]).map(e => e.kind), ['rebound', 'shot']);
+});
+
+test('offensive and legacy rebounds render once without inventing a winner', () => {
+  const result = step({ rebound: { winner: 1, offensive: true } });
+  assert.equal(playByPlayForStep(result, initial)[0].event, 'Offensive rebound by #1.');
+  assert.deepEqual(playByPlayForStep(step({ rebounds: [{ winner: null, defensive: true }] }), initial), []);
+});

@@ -2791,8 +2791,9 @@ const ballHandlerMakeProb = ref(null);
 const ballHandlerBaseProb = ref(null);
 const threePolicyLabels = computed(() => buildPolicyLabels({
   state: currentGameState.value, probabilities: policyProbsForDisplay.value,
-  visibleIds: props.situationEditing && props.situationSelected !== null
-    ? [...new Set([...policyVisibility.value, props.situationSelected])] : [...policyVisibility.value], makeProbability: ballHandlerMakeProb.value,
+  visibleIds: props.situationEditing && !allPoliciesVisible.value
+    ? (props.situationSelected === null ? [] : [props.situationSelected])
+    : [...policyVisibility.value], makeProbability: ballHandlerMakeProb.value,
   showShotValues: showValueAnnotations.value, names: props.playerDisplayNames, numbers: props.playerJerseyNumbers,
 }));
 const DEFENDER_PRESSURE_SHAKE_EPS = 0.001;

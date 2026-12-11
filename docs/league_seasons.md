@@ -5,6 +5,9 @@ checkpoint for both sides. Each pair plays twice with swapped team slots;
 each real team opens one game. A 64-team league has 4,032 games and 126 games
 per team. Seasons support 3v3, 4v4, and 5v5.
 
+For the separate fixed-opponent training experiment, see
+[Exploiter experiments](exploiter_experiments.md).
+
 ## Trainer workflow
 
 1. Open **Leagues**, select a league, and use its **Seasons** section.

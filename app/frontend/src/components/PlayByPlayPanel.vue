@@ -12,6 +12,8 @@ function teamNickname(team) {
   return String(name || '').trim().split(/\s+/).at(-1);
 }
 
+const displayPeriod = period => period === 'Regulation' ? '' : period;
+
 function markdownCell(value) {
   return String(value ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, '<br>');
 }
@@ -22,7 +24,7 @@ async function copyMarkdown() {
   copyStatus.value = '';
   copying.value = true;
   const lines = props.rows.map(row => [
-    [row.period, row.clock].filter(Boolean).join(' '), row.score, teamNickname(row.team), row.event,
+    [displayPeriod(row.period), row.clock].filter(Boolean).join(' '), row.score, teamNickname(row.team), row.event,
   ].map(markdownCell).join(' | '));
   const markdown = ['| Clock | Score | Team | Event |', '| --- | --- | --- | --- |', ...lines.map(line => `| ${line} |`)].join('\n');
   try {
@@ -55,9 +57,9 @@ onBeforeUnmount(() => clearTimeout(copyStatusTimer));
       <table>
         <thead><tr><th>Clock</th><th>Score</th><th>Team</th><th>Event</th></tr></thead>
         <tbody>
-          <tr v-if="!rows.length"><td colspan="4" class="empty">No events yet. Shots, blocks, turnovers, steals, and violations will appear here.</td></tr>
+          <tr v-if="!rows.length"><td colspan="4" class="empty">No events yet. Shots, rebounds, blocks, turnovers, steals, and violations will appear here.</td></tr>
           <tr v-for="row in rows" :key="row.id">
-            <td class="clock"><span>{{ row.period }}</span>{{ row.clock }}</td>
+            <td class="clock"><span v-if="displayPeriod(row.period)">{{ displayPeriod(row.period) }}</span>{{ row.clock }}</td>
             <td class="score">{{ row.score }}</td>
             <td class="team">{{ teamNickname(row.team) }}</td>
             <td>{{ row.event }}</td>

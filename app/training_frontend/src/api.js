@@ -38,6 +38,12 @@ async function requestText(path) {
 }
 
 export const api = {
+  createExploiter: (sourceRunId, checkpointPath, additionalUpdates = 1000, entropyCoefficient = null) => request('/exploiter-experiments', {
+    method: 'POST', body: JSON.stringify({source_run_id: sourceRunId, checkpoint_path: checkpointPath,
+      additional_updates: additionalUpdates, entropy_coefficient: entropyCoefficient}),
+  }),
+  exploiterReport: id => request(`/exploiter-experiments/${id}`),
+  stopExploiter: id => request(`/exploiter-experiments/${id}/stop`, {method:'POST'}),
   workerSlot: () => request('/worker-slot'),
   listSeasons: id => request(`/leagues/${id}/seasons`),
   getSeason: id => request(`/seasons/${id}`),
@@ -81,11 +87,12 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ config, idempotency_key: idempotencyKey }),
   }),
-  resumeRun: (id, confirmProvenanceMismatch = false, additionalHistoricalEvalUpdates = []) => request(`/runs/${id}/resume`, {
+  resumeRun: (id, confirmProvenanceMismatch = false, additionalHistoricalEvalUpdates = [], entropyCoefficient = null) => request(`/runs/${id}/resume`, {
     method: 'POST',
     body: JSON.stringify({
       confirm_provenance_mismatch: confirmProvenanceMismatch,
       additional_historical_eval_updates: additionalHistoricalEvalUpdates,
+      entropy_coefficient: entropyCoefficient,
     }),
   }),
   continueRun: (

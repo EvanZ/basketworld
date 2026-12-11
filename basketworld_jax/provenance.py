@@ -33,6 +33,7 @@ RESUME_CONFIG_EXCLUDED_KEYS = frozenset(
         "mlflow_resume_run_id",
         "num_updates",
         "resume_checkpoint",
+        "start_fixed_opponent_branch",
         "training_status_file",
     }
 )

@@ -28,6 +28,7 @@ import { downloadChartPng } from './chartPng'
 import LeagueManager from './LeagueManager.vue'
 import LeagueSelector from './LeagueSelector.vue'
 import RosterMatchmaking from './RosterMatchmaking.vue'
+import ExploiterExperiment from './ExploiterExperiment.vue'
 
 const defaultConfig = () => ({
   name: `halfcourt-${new Date().toISOString().slice(0, 10)}`,
@@ -193,9 +194,9 @@ const loadingRuns = ref(false)
 const runsLoaded = ref(false)
 const runStatusFilter = ref('all')
 const runStatuses = ['queued', 'starting', 'running', 'pausing', 'paused', 'stopping', 'stopped', 'completed', 'failed']
-const filteredRuns = computed(() => runStatusFilter.value === 'all'
-  ? runs.value
-  : runs.value.filter((run) => run.status === runStatusFilter.value))
+const filteredRuns = computed(() => runs.value.filter((run) =>
+  !run.provenance?.exploiter_experiment &&
+  (runStatusFilter.value === 'all' || run.status === runStatusFilter.value)))
 const selected = ref(null)
 const config = ref(defaultConfig())
 const configInputDrafts = ref({})
@@ -245,6 +246,11 @@ const canPause = computed(() => selected.value?.status === 'running')
 const canResume = computed(() => selected.value?.status === 'paused')
 const canRecover = computed(() => ['stopped', 'failed'].includes(selected.value?.status))
 const resumeHistoricalEvalUpdates = ref('')
+const resumeEntropyCoefficient = ref('')
+const resumeEntropyError = computed(() => {
+  const value = String(resumeEntropyCoefficient.value).trim()
+  return value && (!Number.isFinite(Number(value)) || Number(value) < 0) ? 'Enter a nonnegative finite entropy coefficient.' : ''
+})
 const resumeHistoricalEvalInput = computed(() => parseHistoricalEvalUpdates(resumeHistoricalEvalUpdates.value))
 const resumeHistoricalEvalSchedule = computed(() => {
   const existing = savedHistoricalEvalUpdates(selected.value)
@@ -880,6 +886,7 @@ async function selectRun(run) {
     continuationUpdates.value = 10000
     continuationHistoricalEvalUpdates.value = ''
     resumeHistoricalEvalUpdates.value = ''
+    resumeEntropyCoefficient.value = ''
     logs.value = logText
     eloSummary.value = null
     eloError.value = ''
@@ -969,16 +976,18 @@ async function withProvenanceConfirmation(requestAction) {
 }
 
 async function resumeRun() {
-  if (activeWorker.value || !selected.value || (!canResume.value && !canRecover.value) || resumeHistoricalEvalSchedule.value.error) return
+  if (activeWorker.value || !selected.value || (!canResume.value && !canRecover.value) || resumeHistoricalEvalSchedule.value.error || resumeEntropyError.value) return
   loading.value = true
   error.value = ''
   try {
     const response = await withProvenanceConfirmation((confirmed) => (
-      api.resumeRun(selected.value.id, confirmed, resumeHistoricalEvalInput.value.updates)
+      api.resumeRun(selected.value.id, confirmed, resumeHistoricalEvalInput.value.updates,
+        String(resumeEntropyCoefficient.value).trim() === '' ? null : Number(resumeEntropyCoefficient.value))
     ))
     if (response) {
       selected.value = response.run
       resumeHistoricalEvalUpdates.value = ''
+      resumeEntropyCoefficient.value = ''
       await loadRuns()
     }
   } catch (cause) {
@@ -1059,6 +1068,7 @@ onBeforeUnmount(() => {
         <button :class="{ active: activeView === 'runs' }" @click="activeView = 'runs'">Runs</button>
         <button :class="{ active: activeView === 'new' }" @click="openNewRun">New run</button>
         <button :class="{ active: activeView === 'leagues' }" @click="activeView = 'leagues'">Leagues</button>
+        <button :class="{ active: activeView === 'exploiter' }" @click="activeView = 'exploiter'">Exploiter experiment</button>
         <button :disabled="!selected" :class="{ active: activeView === 'detail' }" @click="activeView = 'detail'">Run detail</button>
       </nav>
       <div class="worker-card">
@@ -1073,7 +1083,7 @@ onBeforeUnmount(() => {
       <header>
         <div>
           <p class="eyebrow">STANDALONE CONTROL PLANE</p>
-          <h1>{{ activeView === 'leagues' ? 'Leagues' : activeView === 'new' ? 'Launch training' : activeView === 'detail' ? 'Run detail' : 'Training runs' }}</h1>
+          <h1>{{ activeView === 'leagues' ? 'Leagues' : activeView === 'exploiter' ? 'Exploiter experiment' : activeView === 'new' ? 'Launch training' : activeView === 'detail' ? 'Run detail' : 'Training runs' }}</h1>
         </div>
         <button class="ghost" @click="refreshApp">Refresh</button>
       </header>
@@ -1081,6 +1091,7 @@ onBeforeUnmount(() => {
       <div v-if="error" class="error-banner">{{ error }}</div>
 
       <LeagueManager v-show="activeView === 'leagues'" />
+      <ExploiterExperiment v-if="activeView === 'exploiter'" />
 
       <section v-if="activeView === 'runs'" class="panel">
         <div class="panel-heading">
@@ -1265,6 +1276,7 @@ onBeforeUnmount(() => {
                     <span>Add Elo checkpoints</span>
                     <input v-model="resumeHistoricalEvalUpdates" type="text" inputmode="numeric" placeholder="e.g. 15000, 20000, 25000" :disabled="loading" />
                   </label>
+                  <label><span>Fixed entropy coefficient</span><input v-model="resumeEntropyCoefficient" type="number" min="0" step="any" placeholder="Keep current schedule" :disabled="loading" /></label>
                 </div>
                 <div class="continuation-details">
                   <small>After U{{ selected.current_update.toLocaleString() }}, through U{{ selected.target_updates.toLocaleString() }} · same MLflow run</small>
@@ -1272,8 +1284,10 @@ onBeforeUnmount(() => {
                   <small v-if="resumeHistoricalEvalSchedule.error" class="error-text">{{ resumeHistoricalEvalSchedule.error }}</small>
                   <small v-else>Resulting schedule: {{ formatUpdates(resumeHistoricalEvalSchedule.updates) }}</small>
                   <small>Leave blank to keep the current schedule. Changes are saved when resuming.</small>
+                  <small>Entropy: leave blank to keep the current schedule, or enter a fixed value (for example, 0.2) for subsequent updates.</small>
+                  <small v-if="resumeEntropyError" class="error-text">{{ resumeEntropyError }}</small>
                 </div>
-                <button class="primary" :disabled="loading || Boolean(activeWorker) || !!resumeHistoricalEvalSchedule.error" @click="resumeRun">{{ canResume ? 'Resume' : 'Recover checkpoint' }}</button>
+                <button class="primary" :disabled="loading || Boolean(activeWorker) || !!resumeHistoricalEvalSchedule.error || !!resumeEntropyError" @click="resumeRun">{{ canResume ? 'Resume' : 'Recover checkpoint' }}</button>
               </div>
               <div v-if="selected.status === 'completed'" class="continue-control">
                 <div class="continuation-inputs">

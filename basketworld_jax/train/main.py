@@ -1205,6 +1205,11 @@ def build_train_parser():
         help="Keep a provided frozen opponent fixed instead of resampling from saved JAX checkpoints.",
     )
     parser.add_argument(
+        "--start-fixed-opponent-branch",
+        action="store_true",
+        help="Start fresh games from a restored checkpoint against one fixed opponent; for the initial launch only.",
+    )
+    parser.add_argument(
         "--grouped-opponent-sampling",
         action="store_true",
         help=(
@@ -1706,6 +1711,7 @@ def build_train_config_schema(args) -> list[dict[str, Any]]:
         "control_file",
         "training_status_file",
         "resume_checkpoint",
+        "start_fixed_opponent_branch",
         "mlflow_resume_run_id",
     }
     fields: list[dict[str, Any]] = []
@@ -1829,6 +1835,13 @@ def validate_train_args(args) -> None:
         raise SystemExit(str(exc)) from exc
     if args.roster_matchmaking == 'pfsp' and not getattr(args, 'enable_multi_possession', False):
         raise SystemExit('Roster PFSP requires full multi-possession games.')
+    if getattr(args, 'start_fixed_opponent_branch', False):
+        if not (getattr(args, 'resume_checkpoint', '') and
+                getattr(args, 'frozen_opponent_checkpoint', '') and
+                getattr(args, 'disable_opponent_pool', False)):
+            raise SystemExit('A fixed-opponent branch requires a resume checkpoint, a frozen opponent checkpoint, and a disabled opponent pool.')
+        if Path(args.resume_checkpoint).resolve() != Path(args.frozen_opponent_checkpoint).resolve():
+            raise SystemExit('The initial fixed-opponent branch must start from the frozen opponent checkpoint.')
     if getattr(args, "opponent_pool_sampling", "recency") == "pfsp":
         if not getattr(args, "enable_multi_possession", False) or getattr(args, "disable_opponent_pool", False):
             raise SystemExit("PFSP requires multi-possession games and an enabled opponent pool.")
@@ -4442,6 +4455,7 @@ def _log_mlflow_params(
         ),
         "jax/resume_reset_env_state": bool(
             getattr(args, "resume_reset_env_state", False)
+            or getattr(args, "start_fixed_opponent_branch", False)
             or (
                 str(getattr(args, "continue_run_id", "") or "").strip()
                 and not bool(getattr(args, "continue_preserve_env_state", False))
@@ -7969,8 +7983,21 @@ def run_training_loop(args) -> dict[str, Any]:
     )
 
     reset_resume_env_state = False
+    branch_start = False
     if resume_checkpoint:
         checkpoint_payload = load_checkpoint(resume_checkpoint)
+        if getattr(args, 'start_fixed_opponent_branch', False):
+            if checkpoint_payload.get('opt_state') is None:
+                raise SystemExit('The source checkpoint is missing optimizer state; the exploiter cannot start.')
+            if (initial_selector_opt_state is not None and
+                    checkpoint_payload.get('selector_opt_state') is None):
+                raise SystemExit('The source checkpoint is missing selector optimizer state; the exploiter cannot start.')
+            if not isinstance(checkpoint_payload.get('resolved_training_config'), dict):
+                raise SystemExit('The source checkpoint lacks a saved training configuration; the exploiter cannot start.')
+            if intent_disc_enabled:
+                discriminator = checkpoint_payload.get('intent_discriminator_state') or {}
+                if discriminator.get('params') is None or discriminator.get('opt_state') is None:
+                    raise SystemExit('The source checkpoint is missing intent discriminator optimizer state; the exploiter cannot start.')
         latest_checkpoint_provenance = dict(
             checkpoint_payload.get("source_provenance", {}) or {}
         ) or None
@@ -8056,13 +8083,14 @@ def run_training_loop(args) -> dict[str, Any]:
         continuation_preserves_env_state = bool(
             getattr(args, "continue_preserve_env_state", False)
         )
-        reset_resume_env_state = bool(
+        branch_start = bool(getattr(args, 'start_fixed_opponent_branch', False))
+        reset_resume_env_state = branch_start or bool(
             getattr(args, "resume_reset_env_state", False)
         ) or (
             continuation_checkpoint_info is not None
             and not continuation_preserves_env_state
         )
-        if args._league_snapshot is not None and reset_resume_env_state:
+        if args._league_snapshot is not None and reset_resume_env_state and not branch_start:
             raise SystemExit(
                 "League training must preserve its roster assignments and RNG on resume; "
                 "remove --resume-reset-env-state and use --continue-preserve-env-state for continuation."
@@ -8116,6 +8144,10 @@ def run_training_loop(args) -> dict[str, Any]:
         restored_opponent_pool = checkpoint_payload.get("opponent_pool_state")
         restored_cache_state = (restored_opponent_pool or {}).get("cache_state")
         restored_pending_params = (restored_opponent_pool or {}).get("pending_params")
+        if branch_start:
+            # Old game-pinned opponents belong to the source run.  The new
+            # branch starts new games with the single frozen candidate above.
+            restored_cache_state = restored_pending_params = None
         if bool(restored_cache_state) != bool(cache_interval):
             raise SystemExit(
                 "Opponent snapshot cache mode differs from the resume checkpoint; "
@@ -8126,7 +8158,7 @@ def run_training_loop(args) -> dict[str, Any]:
                 "A cached-opponent resume must preserve its pinned game state; "
                 "start a fresh run for incompatible environment changes."
             )
-        saved_sampling = (restored_opponent_pool or {}).get("sampling_config")
+        saved_sampling = None if branch_start else (restored_opponent_pool or {}).get("sampling_config")
         if saved_sampling and saved_sampling["mode"] != sampling_config["mode"]:
             raise SystemExit("Opponent sampling mode differs from the resume checkpoint.")
         if pfsp_enabled:
@@ -8219,8 +8251,8 @@ def run_training_loop(args) -> dict[str, Any]:
             grouped_opponent_params = None
         train_history = []
         deploy_eval_history = []
-        eval_trajectories = list(checkpoint_payload.get("eval_trajectories", []))
-        last_metrics = checkpoint_payload.get("last_metrics")
+        eval_trajectories = [] if branch_start else list(checkpoint_payload.get("eval_trajectories", []))
+        last_metrics = None if branch_start else checkpoint_payload.get("last_metrics")
     else:
         completed_updates = 0
         params = initial_params
@@ -8389,6 +8421,35 @@ def run_training_loop(args) -> dict[str, Any]:
             for role in TRAINING_ROLES:
                 roster_matchmaker.assignments(current_states[role].roster_ids, opponent_deterministic_modes[role],
                     initial_roster_probs, update=0, learner_side=0 if role == 'offense' else 1)
+    if branch_start:
+        # Start new games so the frozen opponent never replaces a policy in a
+        # game already in progress. Draw rosters using saved matchmaking state.
+        initial_roster_probs = roster_matchmaker.probabilities() if roster_matchmaker else None
+        mode_prob = _opponent_deterministic_episode_prob_for_update(args, completed_updates + 1)
+        opponent_deterministic_modes = {
+            role: jnp.asarray(opponent_rng.random(int(args.kernel_batch_size)) < mode_prob, dtype=jnp.bool_)
+            for role in TRAINING_ROLES
+        }
+        base_key, reset_block_key = jax.random.split(base_key)
+        role_reset_keys = jax.random.split(reset_block_key, len(TRAINING_ROLES))
+        for role, role_reset_key in zip(TRAINING_ROLES, role_reset_keys, strict=True):
+            initial_static = initial_training_statics[role]
+            branch_static = initial_static._replace(
+                roster_pfsp_probabilities=None if initial_roster_probs is None else jnp.asarray(initial_roster_probs),
+                roster_update=jnp.asarray(completed_updates, jnp.int32),
+                multi_possession_limit=jnp.asarray(
+                    _multi_possession_limit_for_update(args, completed_updates + 1),
+                    dtype=initial_static.multi_possession_limit.dtype),
+                check_clearance=jnp.asarray(
+                    _check_clearance_for_update(args, completed_updates + 1),
+                    dtype=initial_static.check_clearance.dtype))
+            current_states[role] = reset_batch_minimal(
+                branch_static, jax.random.split(role_reset_key, int(args.kernel_batch_size)),
+                jax, jnp, opponent_modes=opponent_deterministic_modes[role])
+            if roster_matchmaker is not None:
+                roster_matchmaker.assignments(current_states[role].roster_ids, opponent_deterministic_modes[role],
+                    initial_roster_probs, update=completed_updates, learner_side=0 if role == 'offense' else 1)
+    if roster_matchmaker is not None:
         roster_matchmaker.publish(checkpoint_dir)
     cumulative_episode_usage = _init_cumulative_episode_usage(last_metrics)
 
@@ -10266,6 +10327,7 @@ def run_training_loop(args) -> dict[str, Any]:
             "resumed_from_checkpoint": resume_checkpoint or None,
             "resume_reset_env_state": bool(
                 getattr(args, "resume_reset_env_state", False)
+                or getattr(args, "start_fixed_opponent_branch", False)
                 or (
                     continuation_checkpoint_info is not None
                     and not bool(getattr(args, "continue_preserve_env_state", False))

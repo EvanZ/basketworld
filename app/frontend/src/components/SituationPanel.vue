@@ -66,7 +66,7 @@ function clearance(id, value) {
         <label v-for="id in ids" :key="id"><input type="checkbox" :checked="draft.offense_clearance[id]" :disabled="busy" @change="clearance(id, $event.target.checked)">{{ name(id) }}</label>
       </fieldset>
       <p>Click a player, then an empty hex to place them. Clicks work in both Orbit and Pan; drag to move the camera. A yellow arrow and ring mark the selected player; red marks an invalid destination.</p>
-      <p class="draft-notice" role="status">{{ updating ? 'Updating policies and diagnostics…' : error ? 'Diagnostics unavailable for this edit.' : 'Policies and diagnostics update automatically. The selected player’s policy is shown on the court.' }} Apply when ready to play; Cancel restores the original situation. Switching tabs keeps this draft.</p>
+      <p class="draft-notice" role="status">{{ updating ? 'Updating policies and diagnostics…' : error ? 'Diagnostics unavailable for this edit.' : 'Policies and diagnostics update automatically. The selected player’s policy is shown on the court.' }} Compare actions uses this draft; no need to Apply first. Apply when ready to play; Cancel restores the original situation. Switching tabs keeps this draft.</p>
     </div>
     <p v-if="error" class="situation-error" role="alert">{{ error }}</p>
   </section>

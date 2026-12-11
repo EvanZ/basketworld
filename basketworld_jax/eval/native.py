@@ -3143,6 +3143,22 @@ def _record_turnover_event(
     return reason
 
 
+def _cached_native_eval_runner(cache, jax, jnp, team_a_spec, team_b_spec, *, fixed_pool_mode, game_clock_mode, season_mode=False):
+    """Reuse compatible compiled runners within one explicit evaluation job."""
+    key = (repr(team_a_spec), repr(team_b_spec), bool(fixed_pool_mode), bool(game_clock_mode), bool(season_mode))
+    runner = cache.get(key) if cache is not None else None
+    if runner is None:
+        runner = _build_native_eval_runner(
+            jax, jnp, team_a_spec, team_b_spec,
+            fixed_pool_rng_streams=bool(fixed_pool_mode), game_clock_mode=bool(game_clock_mode), season_mode=bool(season_mode),
+        )
+        if cache is not None:
+            if len(cache) >= 4:
+                cache.pop(next(iter(cache)))
+            cache[key] = runner
+    return runner
+
+
 def run_native_jax_evaluation(
     *,
     num_episodes: int,
@@ -3168,6 +3184,7 @@ def run_native_jax_evaluation(
     progress_event_callback=None,
     batch_result_callback=None,
     unified_checkpoint_payload: Mapping[str, Any] | None = None,
+    eval_runner_cache: dict | None = None,
 ) -> dict[str, Any]:
     def _emit_progress_event(phase: str, **details: Any) -> None:
         if progress_event_callback is None:
@@ -3430,13 +3447,9 @@ def run_native_jax_evaluation(
             f"Fixed-pool schedule team size {fixed_lineup_schedule.team_size} "
             f"does not match the JAX environment team size {config.players}."
         )
-    runner = _build_native_eval_runner(
-        jax,
-        jnp,
-        team_a_spec,
-        team_b_spec,
-        fixed_pool_rng_streams=bool(fixed_pool_mode),
-        game_clock_mode=(config.episode_end_mode == "game_clock"),
+    runner = _cached_native_eval_runner(
+        eval_runner_cache, jax, jnp, team_a_spec, team_b_spec,
+        fixed_pool_mode=fixed_pool_mode, game_clock_mode=config.episode_end_mode == "game_clock",
     )
     _emit_progress_event(
         "runner_ready",

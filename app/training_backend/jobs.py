@@ -78,6 +78,15 @@ class JobManager:
         self._processes: dict[str, subprocess.Popen[bytes]] = {}
         self._lock = repository._lock
         self._season_jobs = None
+        self._exploiter_jobs = None
+
+    @property
+    def exploiters(self):
+        with self._lock:
+            if self._exploiter_jobs is None:
+                from .exploiter_jobs import ExploiterJobs
+                self._exploiter_jobs = ExploiterJobs(self)
+            return self._exploiter_jobs
 
     @property
     def seasons(self):
@@ -272,6 +281,8 @@ class JobManager:
 
     def request_pause(self, run_id: str) -> dict[str, Any]:
         run = self._require_status(run_id, {RunStatus.RUNNING.value})
+        if run.get('provenance', {}).get('exploiter_experiment'):
+            raise RuntimeError('Pausing an exploiter experiment is not supported; stop it if necessary.')
         request_id = str(uuid4())
         _atomic_json(
             Path(run["control_file"]),
@@ -308,6 +319,7 @@ class JobManager:
     def resume(
         self, run_id: str, *, confirm_provenance_mismatch: bool = False,
         additional_historical_eval_updates: list[int] | None = None,
+        entropy_coefficient: float | None = None,
     ) -> dict[str, Any]:
         run = self._require_status(
             run_id,
@@ -317,10 +329,20 @@ class JobManager:
                 RunStatus.FAILED.value,
             },
         )
+        if run.get('provenance', {}).get('exploiter_experiment'):
+            raise RuntimeError('Exploiter experiment recovery is not available through ordinary run resume.')
         config = TrainingRunConfig.model_validate(run["config"])
         self._require_available_worker_slot(run_id)
+        if entropy_coefficient is not None:
+            import math
+            if isinstance(entropy_coefficient, bool) or not isinstance(entropy_coefficient, (int, float)) or not math.isfinite(entropy_coefficient) or entropy_coefficient < 0:
+                raise RuntimeError("Entropy coefficient must be finite and nonnegative.")
+            coefficient = float(entropy_coefficient)
+            overrides = {**config.overrides, 'ent_coef_start': coefficient, 'ent_coef_end': coefficient,
+                         'ent_schedule': 'linear', 'entropy_decay_updates': 1}
+            config = config.model_copy(update={'overrides': overrides, 'resume_entropy_coefficient': coefficient})
         added = list(additional_historical_eval_updates or [])
-        schedule_event = None
+        schedule_event = {'entropy_coefficient': float(entropy_coefficient)} if entropy_coefficient is not None else {}
         if added:
             if any(isinstance(update, bool) or not isinstance(update, int) for update in added):
                 raise RuntimeError("Added Elo checkpoints must be whole-number updates.")
@@ -343,11 +365,11 @@ class JobManager:
                 raise RuntimeError("An added Elo checkpoint is already in the saved schedule.")
             resulting = sorted(set(existing).union(added))
             config = config.model_copy(update={"historical_eval_updates": resulting})
-            schedule_event = {
+            schedule_event.update({
                 "previous_historical_eval_updates": existing,
                 "added_historical_eval_updates": sorted(added),
                 "resulting_historical_eval_updates": resulting,
-            }
+            })
         return self._resume_from_checkpoint(
             run,
             config,
@@ -476,6 +498,7 @@ class JobManager:
         checkpoint_metadata, provenance_comparison = self._preflight_resume(
             checkpoint=checkpoint,
             preview=preview,
+            entropy_override=config.resume_entropy_coefficient,
         )
         added_evaluations = (event_payload or {}).get("added_historical_eval_updates", [])
         if any(update <= int(checkpoint_metadata["update_index"]) for update in added_evaluations):
@@ -506,6 +529,10 @@ class JobManager:
                 **(event_payload or {}),
                 "checkpoint_path": checkpoint,
                 "checkpoint_update": int(checkpoint_metadata["update_index"]),
+                **({"entropy_effective_from_update": int(checkpoint_metadata["update_index"]) + 1,
+                    "previous_entropy_schedule": {k: (checkpoint_metadata.get("resolved_training_config") or {}).get(k)
+                        for k in ("ent_coef", "ent_coef_start", "ent_coef_end", "ent_schedule", "entropy_decay_updates")}}
+                   if (event_payload or {}).get("entropy_coefficient") is not None else {}),
                 "checkpoint_provenance": checkpoint_metadata.get(
                     "source_provenance"
                 ),
@@ -597,7 +624,8 @@ class JobManager:
             if not isinstance(metadata.get(key), dict):
                 raise RuntimeError(f"Resume checkpoint is missing {key} metadata.")
 
-    def _preflight_resume(self, *, checkpoint: str, preview) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _preflight_resume(self, *, checkpoint: str, preview,
+                          entropy_override: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         checkpoint_path = Path(checkpoint)
         if not checkpoint_path.is_dir():
             raise RuntimeError(
@@ -646,10 +674,17 @@ class JobManager:
             saved_config.setdefault("opponent_pfsp_epsilon", 0.1)
             saved_config.setdefault("opponent_snapshot_every_updates", 0)
             expected_config = self._resolved_config_from_preview(preview)
+            allowed_entropy = set()
+            if entropy_override is not None:
+                requested = {'ent_coef_start': entropy_override, 'ent_coef_end': entropy_override,
+                             'ent_schedule': 'linear', 'entropy_decay_updates': 1}
+                if any(expected_config.get(key) != value for key, value in requested.items()):
+                    raise RuntimeError('Saved entropy override does not match the requested fixed schedule.')
+                allowed_entropy = set(requested)
             changed = [
                 key
                 for key in sorted(set(saved_config) | set(expected_config))
-                if saved_config.get(key) != expected_config.get(key)
+                if saved_config.get(key) != expected_config.get(key) and key not in allowed_entropy
             ]
             if changed:
                 raise RuntimeError(
@@ -701,8 +736,8 @@ class JobManager:
                 final_status = RunStatus.FAILED.value
             error = None
             if final_status == RunStatus.FAILED.value:
-                error = f"Training worker exited with code {exit_code}."
-                if process is None:
+                error = str(worker_status.get('error') or f"Training worker exited with code {exit_code}.")
+                if process is None and not worker_status.get('error'):
                     error = "Training worker disappeared while the backend was not its parent."
             self.repository.update_run(
                 run["id"],
@@ -717,6 +752,53 @@ class JobManager:
                 status=final_status,
                 message=error,
             )
+        self.launch_queued_exploiters()
+
+    def launch_queued_exploiters(self) -> None:
+        """Start one queued experiment only after the source worker has exited."""
+        with self._lock:
+            active = self.repository.list_active_runs()
+            if active:
+                queued = self.repository.list_runs(limit=10000)
+                for run in queued:
+                    experiment = run.get('provenance', {}).get('exploiter_experiment') or {}
+                    if run['status'] != 'queued' or not experiment.get('wait_for_pause'):
+                        continue
+                    source = next((item for item in active if item['id'] == experiment.get('source_run_id')), None)
+                    source = self.repository.get_run(source['id']) if source else None
+                    if source and source['status'] == 'running':
+                        try:
+                            self.request_pause(source['id'])
+                        except Exception as exc:
+                            self.repository.update_run(run['id'], status='failed', finished_at=utc_now(),
+                                                       error_message=f'Could not pause source run: {exc}')
+                return
+            if self.seasons.repository.list(active_only=True):
+                return
+            for run in self.repository.list_runs(limit=10000):
+                experiment = run.get('provenance', {}).get('exploiter_experiment')
+                if run['status'] != 'queued' or not experiment:
+                    continue
+                source = self.repository.get_run(experiment['source_run_id'])
+                if not source:
+                    self.repository.update_run(run['id'], status='failed', finished_at=utc_now(),
+                                               error_message='Source training run is missing.')
+                    continue
+                if source['status'] in ACTIVE_STATUSES:
+                    continue
+                if _process_matches(source.get('pid'), source.get('process_start_token')):
+                    continue
+                if experiment.get('wait_for_pause') and source['status'] not in {'paused', 'completed'}:
+                    self.repository.update_run(run['id'], status='failed', finished_at=utc_now(),
+                                               error_message='Source run did not pause successfully.')
+                    continue
+                try:
+                    self._launch(run)
+                except Exception as exc:
+                    self.repository.update_run(run['id'], status='failed', finished_at=utc_now(),
+                                               error_message=str(exc))
+                    self._event(run['id'], 'launch_failed', status='failed', message=str(exc))
+                return
 
     def _sync_worker_status(self, run: dict[str, Any]) -> None:
         status = _read_json(run["status_file"])

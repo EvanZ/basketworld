@@ -132,6 +132,44 @@ def test_resume_schedule_checks_durable_checkpoint_not_only_status(paused_schedu
     assert repository.get_run(run["id"])["config"] == run["config"]
 
 
+def test_resume_entropy_override_preserves_checkpoint_and_records_change(paused_schedule_run):
+    manager, repository, run, artifact = paused_schedule_run
+    checkpoint = __import__('pathlib').Path(run['checkpoint_path'])
+    metadata_path = checkpoint / 'metadata.json'
+    metadata = json.loads(metadata_path.read_text())
+    preview = manager.preview(TrainingRunConfig.model_validate(run['config']), run_id=run['id'])
+    metadata['resolved_training_config'] = manager._resolved_config_from_preview(preview)
+    metadata_path.write_text(json.dumps(metadata))
+    before = artifact.read_bytes()
+    with pytest.raises(ProvenanceConfirmationRequired):
+        manager.resume(run['id'], entropy_coefficient=0.2)
+    assert repository.get_run(run['id']) == run
+    result = manager.resume(run['id'], entropy_coefficient=0.2, confirm_provenance_mismatch=True)
+    assert result['id'] == run['id'] and result['mlflow_run_id'] == run['mlflow_run_id']
+    assert result['config']['resume_entropy_coefficient'] == 0.2
+    assert result['config']['overrides']['ent_coef_start'] == 0.2
+    assert result['config']['overrides']['ent_coef_end'] == 0.2
+    assert result['config']['overrides']['entropy_decay_updates'] == 1
+    assert artifact.read_bytes() == before
+    event = next(e for e in repository.list_events(run['id']) if e['event_type'] == 'resume_requested')
+    assert event['payload']['entropy_coefficient'] == 0.2
+    assert event['payload']['entropy_effective_from_update'] == 10001
+    assert event['payload']['previous_entropy_schedule']['ent_coef_start'] == metadata['resolved_training_config']['ent_coef_start']
+    # A failure before the next checkpoint must still permit recovery using
+    # the explicitly saved override against the older checkpoint.
+    repository.update_run(run['id'], status='failed')
+    recovered = manager.resume(run['id'], confirm_provenance_mismatch=True)
+    assert recovered['config']['resume_entropy_coefficient'] == 0.2
+
+
+@pytest.mark.parametrize('coefficient', [-1, float('inf'), float('nan'), True])
+def test_resume_rejects_invalid_entropy_without_mutation(paused_schedule_run, coefficient):
+    manager, repository, run, _ = paused_schedule_run
+    with pytest.raises(RuntimeError, match='Entropy coefficient'):
+        manager.resume(run['id'], entropy_coefficient=coefficient)
+    assert repository.get_run(run['id']) == run
+
+
 @pytest.mark.parametrize("updates", [[True], [1.5], [-1], [0], [15000, 15000]])
 def test_resume_request_rejects_invalid_milestones(updates):
     from pydantic import ValidationError

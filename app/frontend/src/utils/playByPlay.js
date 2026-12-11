@@ -73,6 +73,19 @@ export function playByPlayForStep(state, previous = {}, names = {}) {
     push(shot.blocked ? 'block' : 'shot', team(id), `${type} by ${player(id)} from ${range}: ${outcome}.${assist}`);
   }
 
+  // A shot and its rebound can be resolved in the same simulation step.
+  // Prefer the array when present so the legacy singular alias isn't duplicated.
+  const rebounds = Array.isArray(results.rebounds)
+    ? results.rebounds : (results.rebound ? [results.rebound] : []);
+  for (const rebound of rebounds) {
+    if (!rebound || rebound.attempt === false) continue;
+    const winner = playerId(rebound.winner ?? rebound.winner_player_id ?? rebound.player_id);
+    if (winner === null) continue;
+    const type = rebound.offensive ? 'Offensive rebound'
+      : rebound.defensive ? 'Defensive rebound' : 'Rebound';
+    push('rebound', team(winner), `${type} by ${player(winner)}.`);
+  }
+
   const turnovers = Array.isArray(results.turnovers) ? results.turnovers : [];
   for (const turnover of turnovers) {
     const reason = String(turnover.reason || 'turnover');
@@ -110,7 +123,9 @@ export function buildPlayByPlay(states = [], names = {}, limit = 240) {
   // State zero is the starting position, not another execution of its last action.
   for (let i = states.length - 1; i >= 1 && rows.length < limit; i -= 1) {
     const events = playByPlayForStep(states[i], states[i - 1], names);
-    events.forEach((event, index) => rows.push({ ...event, id: `${i}-${index}` }));
+    // The table is newest first, including events resolved in the same step.
+    events.map((event, index) => ({ ...event, id: `${i}-${index}` }))
+      .reverse().forEach((event) => rows.push(event));
   }
   return rows.slice(0, limit);
 }

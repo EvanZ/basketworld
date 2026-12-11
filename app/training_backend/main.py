@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from app.training_backend.config import Settings
 from app.training_backend.league_routes import league_router
 from app.training_backend.season_routes import season_router
+from app.training_backend.exploiter_routes import exploiter_router
 from app.training_backend.season_jobs import recover_deleted_season_directories
 from app.training_backend.application_training import (
     load_application_config_schema,
@@ -93,6 +94,7 @@ app.add_middleware(
 
 app.include_router(league_router(lambda: repository, lambda: settings))
 app.include_router(season_router(lambda: manager.seasons))
+app.include_router(exploiter_router(lambda: manager.exploiters))
 
 
 def _run_or_404(run_id: str) -> dict:
@@ -364,6 +366,7 @@ def resume_run(
             value,
             confirm_provenance_mismatch=request.confirm_provenance_mismatch,
             additional_historical_eval_updates=request.additional_historical_eval_updates,
+            entropy_coefficient=request.entropy_coefficient,
         ),
         "Training resumed.",
     )

@@ -57,6 +57,7 @@ class TrainingRunConfig(BaseModel):
     roster_pfsp_epsilon: float = Field(default=.10, ge=0, le=1, allow_inf_nan=False)
     roster_pfsp_half_life_updates: float = Field(default=500., gt=0, allow_inf_nan=False)
     roster_pfsp_max_effective_games: float = Field(default=256., gt=0, allow_inf_nan=False)
+    resume_entropy_coefficient: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     overrides: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -249,6 +250,7 @@ class RunContinuationRequest(BaseModel):
 class RunResumeRequest(BaseModel):
     confirm_provenance_mismatch: bool = False
     additional_historical_eval_updates: list[StrictInt] = Field(default_factory=list)
+    entropy_coefficient: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     @field_validator("additional_historical_eval_updates")
     @classmethod
