@@ -162,6 +162,34 @@ def test_resume_entropy_override_preserves_checkpoint_and_records_change(paused_
     assert recovered['config']['resume_entropy_coefficient'] == 0.2
 
 
+def test_resume_ignores_stale_copied_entropy_marker_only_when_schedule_matches(paused_schedule_run):
+    manager, repository, run, _ = paused_schedule_run
+    metadata_path = __import__('pathlib').Path(run['checkpoint_path']) / 'metadata.json'
+    metadata = json.loads(metadata_path.read_text())
+    config = TrainingRunConfig.model_validate(run['config'])
+    metadata['resolved_training_config'] = manager._resolved_config_from_preview(manager.preview(config, run_id=run['id']))
+    metadata_path.write_text(json.dumps(metadata))
+    stale = {**run['config'], 'resume_entropy_coefficient': 0.3}
+    repository.update_run(run['id'], config_json=json.dumps(stale))
+    resumed = manager.resume(run['id'], confirm_provenance_mismatch=True)
+    assert resumed['config']['resume_entropy_coefficient'] is None
+    assert resumed['config']['overrides'] == run['config']['overrides']
+
+
+def test_resume_rejects_stale_marker_when_checkpoint_schedule_differs(paused_schedule_run):
+    manager, repository, run, _ = paused_schedule_run
+    metadata_path = __import__('pathlib').Path(run['checkpoint_path']) / 'metadata.json'
+    metadata = json.loads(metadata_path.read_text())
+    config = TrainingRunConfig.model_validate(run['config'])
+    saved = manager._resolved_config_from_preview(manager.preview(config, run_id=run['id']))
+    saved['ent_coef_start'] = 0.123
+    metadata['resolved_training_config'] = saved
+    metadata_path.write_text(json.dumps(metadata))
+    repository.update_run(run['id'], config_json=json.dumps({**run['config'], 'resume_entropy_coefficient': 0.3}))
+    with pytest.raises(RuntimeError, match='Saved entropy override'):
+        manager.resume(run['id'], confirm_provenance_mismatch=True)
+
+
 @pytest.mark.parametrize('coefficient', [-1, float('inf'), float('nan'), True])
 def test_resume_rejects_invalid_entropy_without_mutation(paused_schedule_run, coefficient):
     manager, repository, run, _ = paused_schedule_run

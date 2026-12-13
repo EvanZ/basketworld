@@ -382,3 +382,81 @@ the trainer frontend. Supply `PLAYWRIGHT_MODULE` if Playwright is not installed
 in the normal Node resolution path and `CHROME_BIN` if needed. This test creates
 leagues only in the explicitly supplied test API; never point it at a user
 library. Backend coverage lives in `app/training_backend/tests/test_leagues.py`.
+
+### Evolving training opponents
+
+In **New run**, enable **Train opponents too** to train both sides of the same games.
+The main policy learns in every game; the selected pool opponent learns from its own
+team's experience. New runs start from scratch, including when using **Copy config**.
+The initial pool contains one copy of the main policy. Later members copy the main
+policy and its optimizer at `opponent_snapshot_every_updates`, up to
+`opponent_pool_size` opponents (the main policy is additional).
+
+Use a positive snapshot interval, pool size of at least two, multi-possession games,
+and sampled, game-pinned opponents. The initial implementation requires intent
+learning and the intent selector to be disabled. Incompatible copied settings are
+reported during launch preview rather than silently changed.
+
+The learner is called **main**. Pool members are displayed as **ckpt0**, **ckpt50**,
+**ckpt100**, and so on, using the main update at which they branched. These names
+stay fixed while their weights continue learning.
+
+Each opponent keeps its own learned weights and optimizer. PPO settings are shared,
+and schedules follow the main run's update clock. Games keep their assigned branch
+and rosters; policy weights can update between rollouts. Run detail shows each
+branch's source update, completed games, actual win percentage, training steps,
+learning updates, and most recent training update.
+
+Pause/resume restores the complete evolving pool. A retired branch keeps its summary,
+but its final weights are not permanently archived. **Elo continues to evaluate
+against fixed historical main-policy checkpoints**, never the changing training pool.
+
+### Restart from scratch
+
+On a paused, stopped, failed, or completed run, **Restart from scratch** launches
+and opens a new linked run using the current code. It keeps the saved training
+settings, seed, evaluation schedule, and exact pinned league snapshot. Training
+starts at U0 with fresh policy/optimizer/opponent state and a new MLflow run.
+The previous run's results, logs, checkpoints, and Elo history remain available;
+the new run has a **Restarted from** link back to it.
+
+Restart becomes available once the previous worker has exited and the worker slot
+is free. It launches directly without going through the Copy config form. Use
+**Copy as new run** when you want to edit settings before launch; use **Resume** or
+**Recover checkpoint** when you want to continue learning from saved weights.
+
+## Fast Mode checkpoint preparation
+
+Checkpoint saves automatically prepare CPU executables for game reset,
+observation construction and single-court Fast Mode steps before publishing the
+checkpoint. The first checkpoint for an environment/observation configuration
+pays the compilation cost. Later saves reuse the preparation.
+A cache failure is reported in the training log and checkpoint saving continues.
+
+The executables are stored locally in `var/jax_compilation_cache/`. Training and
+the UI share this directory. Set `BASKETWORLD_JAX_CACHE_DIR` to choose another
+local directory, or use JAX's existing `JAX_COMPILATION_CACHE_DIR` setting, which
+takes precedence. The cache is separate from checkpoint and MLflow artifacts.
+
+The UI loads the prepared reset and observation functions when initializing a
+game, and prepares the Fast Mode step function in the background. Initial policy
+diagnostics reuse the same observation function. Reset still samples from the
+requested seed, and observations are recomputed from the current board; the
+cache stores executable code, not player skills, positions or model outputs.
+Compatibility checks include simulator source, static rules and rebound tables,
+input shapes and dtypes, observation features, JAX versions, CPU features and
+compilation settings.
+Changes that invalidate an executable trigger preparation of a new one.
+Random player skills and positions do not require new executables when their
+shapes and dtypes are unchanged. A corrupt cache is rebuilt automatically.
+
+To prepare an existing checkpoint on the UI machine, run from the repository root:
+
+```bash
+.env/bin/python -m basketworld_jax.fast_mode /path/to/checkpoint
+```
+
+The command reads the checkpoint metadata and prepares all three functions using a
+temporary state. It leaves checkpoint contents intact. Checkpoints trained on a
+different machine may need preparation on the UI machine because compiled
+executables depend on the local hardware and software.

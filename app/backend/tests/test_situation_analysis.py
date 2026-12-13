@@ -11,7 +11,7 @@ from app.backend.state import GameState
 from app.backend.schemas import SituationAnalysisRequest
 from app.backend.situations import situation_command
 from app.backend import situation_analysis as jobs
-from basketworld_jax.eval.situation_actions import summarize, AnalysisCancelled
+from basketworld_jax.eval.situation_actions import summarize, AnalysisCancelled, PossessionActionEvaluator
 from basketworld_jax.box_score import BOX_SCORE_FIELDS
 
 
@@ -34,6 +34,7 @@ def test_capture_and_real_jax_rollouts_preserve_live_state_rng_and_pair_all_acti
     from dataclasses import asdict
     runtime.raw_model.spec = SimpleNamespace(**asdict(runtime.raw_model.spec), flat_obs_dim=obs.shape[-1])
     before = runtime.capture_snapshot()
+    runtime.raw_model.metadata['trainer_config'] = {'gamma': .95}
     evaluator, arrays, metadata = jobs.capture(runtime, request)
     assert_state_equal(runtime.state, before['state'])
     np.testing.assert_array_equal(runtime.raw_model._sample_key, before['raw_model_sample_key'])
@@ -50,6 +51,12 @@ def test_capture_and_real_jax_rollouts_preserve_live_state_rng_and_pair_all_acti
     np.testing.assert_array_equal(runtime.raw_model._sample_key, before['raw_model_sample_key'])
     again = evaluator.run(count=2, seed=13, cancel=threading.Event(), progress=lambda *_: None, chunk_size=2, max_steps=8)
     assert result == again
+    critic = evaluator.run(count=2, seed=13, cancel=threading.Event(), progress=lambda *_: None,
+                           chunk_size=2, analysis_mode='critic')
+    for rollout_row in result['rows']:
+        critic_row = next(row for row in critic['rows'] if row['action'] == rollout_row['action'])
+        assert rollout_row['critic_estimate'] == pytest.approx(critic_row['critic_estimate'])
+        assert rollout_row['critic_ci'] == pytest.approx(critic_row['ci'])
     cancel = threading.Event(); cancel.set()
     with pytest.raises(AnalysisCancelled):
         evaluator.run(count=2, seed=13, cancel=cancel, progress=lambda *_: None)
@@ -63,16 +70,38 @@ def test_paired_summaries_box_scores_and_truncation():
             stats = np.zeros((2, len(BOX_SCORE_FIELDS)))
             stats[0, BOX_SCORE_FIELDS.index('ast')] = action == 0
             samples.append(dict(index=i, action=action, completed=not(action == 7 and i == 2),
-                                value=i + (action == 7), scores=[i + (action == 7), 0],
+                                value=i + (action == 7), critic_estimate=10*i + action, scores=[i + (action == 7), 0],
                                 players=stats.tolist(), unattributed_turnovers=[1, 0]))
     rows = summarize(samples, [0, 7], [0.5]*14, 0, [[0], [1]], 0)
     shot, stay = rows
     assert shot['advantage'] == 1 and shot['advantage_ci'] == [1, 1]
     assert stay['advantage'] == 0 and stay['advantage_ci'] == [0, 0]
     assert shot['paired_count'] == 2 and shot['truncated'] == 1
+    assert shot['critic_estimate'] == 12 and stay['critic_estimate'] == 5
     assert shot['box_score'][0]['totals']['pts'] == 1.5
     assert shot['box_score'][0]['totals']['tov'] == 1
     assert stay['box_score'][0]['players'][0]['ast'] == 1
+
+
+def test_one_step_critic_uses_selected_team_on_turnovers_and_training_terminal_rules():
+    import jax.numpy as jnp
+
+    evaluator = object.__new__(PossessionActionEvaluator)
+    evaluator.jnp = jnp
+    evaluator.selected_team = 1
+    evaluator.team_ids = [[0, 1], [2, 3]]
+    evaluator.config = SimpleNamespace(episode_end_mode='game_clock')
+    # A two-state critic stand-in distinguishes offense (+4) from defense (-3).
+    def predict(params, role, mask, context):
+        return {'values': jnp.where(role, 4., -3.)}
+    evaluator.models = [None, SimpleNamespace(params={}, _masked_runner=predict)]
+    evaluator._team_inputs = lambda state, team: (state.offense_team == team, None, None)
+    out = SimpleNamespace(state=SimpleNamespace(offense_team=jnp.array([1, 0, 0, 1])),
+                          rewards=jnp.array([[-1., -1., 1., 1.]] * 4),
+                          done=jnp.array([False, False, True, True]),
+                          truncated=jnp.array([False, False, False, True]))
+    estimate = evaluator._critic_target(out.state, out.rewards, out.done, out.truncated, gamma=.5, reward_scale=.25)
+    np.testing.assert_allclose(estimate, [2.5, -1., .5, 2.5])
 
 
 def test_saved_results_survive_manager_restart_and_reject_traversal(tmp_path, monkeypatch):
@@ -97,7 +126,24 @@ def test_capture_rejects_stale_session():
         jobs.capture(runtime, SituationAnalysisRequest(token='stale', selected_player=0))
 
 
-def test_job_routes_persist_complete_results_and_cancel(tmp_path, monkeypatch):
+def test_missing_runtime_recovers_only_matching_captured_board(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, 'STORE', tmp_path)
+    path = tmp_path / ('a' * 32)
+    path.mkdir()
+    context = json.dumps(['old-token', 2, None, False, True, {}])
+    jobs.save(path / 'manifest.json', {'id': path.name, 'created_at': '2026-12-12', 'status': 'complete',
+              'metadata': {'client_context': context, 'selected_player': 2, 'draft': None}})
+    request = SituationAnalysisRequest(token='old-token', selected_player=2, context_key='different-board')
+    with pytest.raises(ValueError, match='no live game or saved comparison matching'):
+        jobs.start_analysis(None, request)
+    request.context_key = context
+    request.draft = {'shot_clock': 3}
+    with pytest.raises(ValueError, match='draft differs'):
+        jobs.start_analysis(None, request)
+
+
+@pytest.mark.parametrize('mode', ['possession', 'critic'])
+def test_job_routes_persist_complete_results_and_cancel(tmp_path, monkeypatch, mode):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app.backend.routes import lifecycle_routes
@@ -107,13 +153,17 @@ def test_job_routes_persist_complete_results_and_cancel(tmp_path, monkeypatch):
     queued = []
     monkeypatch.setattr(jobs, 'EXECUTOR', SimpleNamespace(submit=lambda fn,*args: queued.append((fn,args))))
     evaluator = SimpleNamespace(actions=[0,7],jax=jax,state=np.array([0]),static=np.array([0]),models=[],
-        run=lambda **kwargs: {'rows':[{'mean':1}], 'samples':[{'value':1}]})
+        run=lambda **kwargs: {'analysis_mode': kwargs['analysis_mode'], 'rows':[{'mean':1}], 'samples':[{'value':1}]})
     monkeypatch.setattr(jobs, 'capture', lambda runtime,request: (evaluator, {'positions':np.zeros((1,2,2))},
-        {'rollouts_per_action':request.rollouts_per_action,'seed':request.seed,'selected_player':0}))
+        {'rollouts_per_action':request.rollouts_per_action,'seed':request.seed,'selected_player':0,
+         'analysis_mode':request.analysis_mode}))
     monkeypatch.setattr(lifecycle_routes, 'game_state', SimpleNamespace(jax_runtime=object()))
     app=FastAPI();app.include_router(lifecycle_routes.router)
     client=TestClient(app)
-    first=client.post('/api/situation/analyses',json={'token':'x','selected_player':0,'rollouts_per_action':2})
+    body = {'token':'x','selected_player':0,'rollouts_per_action':2}
+    if mode == 'critic':
+        body['analysis_mode'] = mode
+    first=client.post('/api/situation/analyses',json=body)
     assert first.status_code==200
     ident=first.json()['id']
     assert client.post('/api/situation/analyses',json={'token':'x','selected_player':0}).status_code==400
@@ -123,9 +173,12 @@ def test_job_routes_persist_complete_results_and_cancel(tmp_path, monkeypatch):
     assert json.loads((tmp_path/ident/'result.json').read_text())['samples']==[{'value':1}]
     jobs.JOBS.clear()  # Simulate a fresh server; no model/runtime required to read.
     monkeypatch.setattr(lifecycle_routes, 'game_state', SimpleNamespace(jax_runtime=None))
-    assert client.get(f'/api/situation/analyses/{ident}').json()['result']['rows']==[{'mean':1}]
+    restored = client.get(f'/api/situation/analyses/{ident}').json()
+    assert restored['result']['rows'] == [{'mean':1}]
+    assert restored['result']['analysis_mode'] == restored['metadata']['analysis_mode'] == mode
     assert client.get('/api/situation/analyses').json()['analyses'][0]['id']==ident
-    monkeypatch.setattr(lifecycle_routes, 'game_state', SimpleNamespace(jax_runtime=object()))
+    # A new comparison can use the matching disk capture with no live runtime.
+    monkeypatch.setattr(jobs, '_recover_comparison', lambda request: jobs.capture(None, request))
     other=client.post('/api/situation/analyses',json={'token':'x','selected_player':0}).json()['id']
     client.post(f'/api/situation/analyses/{other}/cancel')
     assert jobs.JOBS[other]['cancel'].is_set()

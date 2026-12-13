@@ -153,7 +153,7 @@ if ! wait_for_port "MLflow" "$MLFLOW_PORT"; then
 fi
 
 start_service "backend" "$ROOT" "$BACKEND_PID_FILE" "$BACKEND_LOG_FILE" \
-  "$PYTHON_BIN" -m uvicorn app.backend.main:app --reload --host "$HOST" --port "$BACKEND_PORT"
+  "$PYTHON_BIN" -m uvicorn app.backend.main:app --reload --reload-dir "$ROOT/app/backend" --reload-dir "$ROOT/basketworld" --reload-dir "$ROOT/basketworld_jax" --host "$HOST" --port "$BACKEND_PORT"
 if ! wait_for_port "backend" "$BACKEND_PORT"; then
   show_start_failure "backend" "$BACKEND_LOG_FILE"
   exit 1

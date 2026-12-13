@@ -24,6 +24,7 @@ import { launchGitCommit, launchWorktreeState } from './runProvenance'
 import { pfspRows, metricDefinition } from './pfsp'
 import { isLegacyLayupMetric, metricPickerCatalog, scoringMetricGroup } from './scoringMetrics'
 import OpponentUsageChart from './OpponentUsageChart.vue'
+import EvolvingOpponentTable from './EvolvingOpponentTable.vue'
 import { downloadChartPng } from './chartPng'
 import LeagueManager from './LeagueManager.vue'
 import LeagueSelector from './LeagueSelector.vue'
@@ -62,8 +63,9 @@ const defaultConfig = () => ({
 
 const PIN_STORAGE_KEY = 'basketworld.training.pinned-configs.v1'
 const PIN_MIGRATION_KEY = 'basketworld.training.pinned-configs.migration.v1'
-const PIN_MIGRATION_VERSION = 'pfsp-exponents-visible-v12'
+const PIN_MIGRATION_VERSION = 'evolving-opponents-visible-v13'
 const MIGRATED_PINNED_FIELDS = [
+  'train_opponents',
   'opponent_snapshot_every_updates',
   'opponent_pool_size',
   'opponent_pool_sampling',
@@ -104,6 +106,7 @@ const DEFAULT_METRICS = [
   'jax/train/truncated_game_count',
 ]
 const DEFAULT_PINNED_FIELDS = [
+  'train_opponents',
   'opponent_snapshot_every_updates',
   'opponent_pool_size',
   'opponent_pool_sampling',
@@ -306,6 +309,9 @@ const canContinue = computed(() => (
   && continuationTarget.value <= 1_000_000
   && !continuationHistoricalEvalSchedule.value.error
 ))
+const canRestart = computed(() => ['paused', 'stopped', 'failed', 'completed'].includes(selected.value?.status)
+  && !selected.value?.provenance?.exploiter_experiment)
+const restartRequest = ref(null)
 const canCheckpoint = computed(() => selected.value?.status === 'running')
 const canStop = computed(() => ['starting', 'running', 'pausing'].includes(selected.value?.status))
 const provenanceComparison = computed(() => selected.value?.provenance_comparison || null)
@@ -684,6 +690,7 @@ function fieldLabel(field) {
     check_deadline_steps: 'Check pickup seconds',
     check_setup_steps: 'Pre-check setup steps',
     check_clearance: 'Check-clearance rings',
+    train_opponents: 'Train opponents too',
     random_check_location: 'Randomize check location',
     require_all_offense_clear: 'Require all offense to clear the arc',
     prefer_higher_percentage_shot: 'Prefer higher-percentage layup or dunk',
@@ -943,6 +950,26 @@ async function launch() {
     error.value = cause.message
   } finally {
     launching.value = false
+  }
+}
+
+async function restartRun() {
+  if (!selected.value || !canRestart.value || loading.value || activeWorker.value) return
+  const sourceId = selected.value.id
+  if (restartRequest.value?.sourceId !== sourceId) {
+    restartRequest.value = { sourceId, key: crypto.randomUUID() }
+  }
+  loading.value = true
+  error.value = ''
+  try {
+    const response = await api.restartRun(sourceId, restartRequest.value.key)
+    restartRequest.value = null
+    await loadRuns({ preserveSelection: false })
+    await selectRun(response.run)
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    loading.value = false
   }
 }
 
@@ -1264,10 +1291,15 @@ onBeforeUnmount(() => {
             <div>
               <p class="eyebrow">{{ selected.preset }}</p>
               <h2>{{ selected.name }}</h2>
+              <p v-if="selected.provenance?.restart_of">Restarted from
+                <button type="button" @click="selectRun({ id: selected.provenance.restart_of.run_id })">{{ selected.provenance.restart_of.name }}</button>
+              </p>
               <span class="status-pill" :class="selected.status">{{ selected.status }}</span>
             </div>
             <div class="actions">
               <button @click="cloneRun(selected)">Copy as new run</button>
+              <button v-if="canRestart" :disabled="loading || Boolean(activeWorker)" @click="restartRun"
+                title="Start a new linked run at U0 with the same settings, league, and seed. The previous run is preserved.">Restart from scratch</button>
               <button :disabled="loading || !canCheckpoint" @click="runAction('checkpoint')">Checkpoint</button>
               <button :disabled="loading || !canPause" @click="runAction('pause')">Pause</button>
               <div v-if="canResume || canRecover" class="continue-control">
@@ -1438,6 +1470,7 @@ onBeforeUnmount(() => {
               </table>
             </details>
           <RosterMatchmaking v-if="selected?.config?.roster_source === 'league'" :key="selected.id" :run-id="selected.id" />
+            <EvolvingOpponentTable :rows="selected.worker_status?.metrics?.evolving_opponents || []" />
             <OpponentUsageChart :key="selected.id" :metrics="availableMetrics" :run-name="selected.name" @select-metric="chooseMetric" />
             <details v-if="pfspOpponents.length" class="pfsp-details">
               <summary>PFSP scores and sampling details</summary>

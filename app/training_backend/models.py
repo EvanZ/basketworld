@@ -143,6 +143,10 @@ class RunCreateRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=200)
 
 
+class RunRestartRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=200)
+
+
 class MlflowImportRequest(BaseModel):
     tracking_uri: str = Field(min_length=1, max_length=2048)
     run_id: str = Field(min_length=1, max_length=128)

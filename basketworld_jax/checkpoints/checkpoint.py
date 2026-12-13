@@ -123,7 +123,20 @@ def build_checkpoint_payload(
             "roster_pfsp_state": pool_state.get("roster_pfsp_state"),
             "sampling_config": pool_state.get("sampling_config"),
             "cache_state": pool_state.get("cache_state"),
+            "evolving_enabled": pool_state.get("evolving_state") is not None,
         }
+        if pool_state.get("evolving_state") is not None:
+            evolving = pool_state["evolving_state"]
+            payload["opponent_pool_state"]["evolving_metadata"] = {
+                "version": evolving["version"], "retired": evolving["retired"],
+                "branches": [{k: v for k, v in branch.items() if k not in {"opt_state", "key"}}
+                             for branch in evolving["branches"]],
+            }
+            payload["state"]["evolving_opponents"] = _tree_to_numpy({
+                "key": evolving["key"], "pending": evolving["pending"],
+                "branches": [{"opt_state": branch["opt_state"], "key": branch["key"]}
+                             for branch in evolving["branches"]],
+            })
         payload["state"]["opponent_candidate_params"] = _tree_to_numpy(
             pool_state.get("candidate_params")
         )
@@ -247,11 +260,22 @@ def _payload_from_metadata(metadata: dict[str, Any], state: dict[str, Any]) -> d
         )
         payload["opponent_pool_state"] = {
             **pool_meta,
+            "evolving_state": state.get("evolving_opponents"),
             "candidate_params": state.get("opponent_candidate_params"),
             "pending_params": state.get("opponent_pending_params"),
             "assignments": state.get("opponent_assignments", {}),
             "deterministic_modes": state.get("opponent_deterministic_modes", {}),
         }
+        if pool_meta.get("evolving_enabled"):
+            tensors = state.get("evolving_opponents")
+            descriptors = pool_meta.get("evolving_metadata")
+            if tensors is None or descriptors is None or len(tensors["branches"]) != len(descriptors["branches"]):
+                raise ValueError("Checkpoint lacks complete evolving opponent state.")
+            payload["opponent_pool_state"]["evolving_state"] = {
+                **descriptors, **tensors,
+                "branches": [{**info, **values} for info, values in
+                             zip(descriptors["branches"], tensors["branches"], strict=True)],
+            }
     if "env_config" in metadata:
         payload["env_config"] = _from_jsonable(metadata["env_config"])
     if "intent_discriminator_state" in metadata:
@@ -350,7 +374,16 @@ def _save_orbax_state(path: str | Path, state: dict[str, Any]) -> None:
     import orbax.checkpoint as ocp
 
     checkpointer = ocp.StandardCheckpointer()
-    checkpointer.save(_state_dir(path), state, force=True)
+    # StandardCheckpointer cannot write zero-sized tensors (for example the
+    # random-roster mode's empty roster history). Preserve them losslessly.
+    import jax
+    def encode_empty(value):
+        if isinstance(value, np.ndarray) and value.size == 0:
+            return {"__bw_empty_shape__": np.asarray(value.shape, dtype=np.int64),
+                    "__bw_empty_dtype__": np.frombuffer(value.dtype.str.encode("ascii"), dtype=np.uint8)}
+        return value
+    encoded = jax.tree.map(encode_empty, state)
+    checkpointer.save(_state_dir(path), encoded, force=True)
     checkpointer.wait_until_finished()
     checkpointer.close()
 
@@ -361,7 +394,15 @@ def _load_orbax_state(path: str | Path) -> dict[str, Any]:
     checkpointer = ocp.StandardCheckpointer()
     try:
         restored = checkpointer.restore(_state_dir(path))
-        return dict(restored)
+        import jax
+        def is_empty(value):
+            return isinstance(value, dict) and set(value) == {"__bw_empty_shape__", "__bw_empty_dtype__"}
+        def decode_empty(value):
+            if is_empty(value):
+                dtype = bytes(np.asarray(value["__bw_empty_dtype__"], dtype=np.uint8)).decode("ascii")
+                return np.empty(tuple(np.asarray(value["__bw_empty_shape__"], dtype=int)), dtype=dtype)
+            return value
+        return dict(jax.tree.map(decode_empty, restored, is_leaf=is_empty))
     finally:
         checkpointer.close()
 

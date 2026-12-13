@@ -43,6 +43,7 @@ from app.training_backend.models import (
     RunContinuationRequest,
     RunResumeRequest,
     RunCreateRequest,
+    RunRestartRequest,
     RunDetail,
     RunPreview,
     TrainingRun,
@@ -344,6 +345,13 @@ def get_run_logs(
             return handle.read().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return ""
+
+
+@app.post("/api/v1/runs/{run_id}/restart", response_model=RunActionResponse)
+def restart_run(run_id: str, request: RunRestartRequest) -> RunActionResponse:
+    manager.poll()
+    return _action(run_id, lambda value: manager.restart(value, idempotency_key=request.idempotency_key),
+                   "Restarted from scratch as a new linked run.")
 
 
 @app.post("/api/v1/runs/{run_id}/checkpoint", response_model=RunActionResponse)

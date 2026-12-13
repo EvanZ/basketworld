@@ -624,42 +624,14 @@ def _resolve_start_template_library_for_init(
 
 def _jax_local_env_config_from_metadata(policy_obj) -> tuple[dict, dict, dict, dict | None]:
     metadata = get_policy_metadata(policy_obj) or {}
-    frozen_config = dict(metadata.get("frozen_config", {}) or {})
-    env_config = dict(metadata.get("env_config", {}) or {})
-    config = env_config or frozen_config
-    if not config:
-        raise HTTPException(
-            status_code=400,
-            detail="JAX checkpoint is missing env_config/frozen_config metadata.",
-        )
-    training_team = config.get("training_team")
-    if isinstance(training_team, str):
-        config["training_team"] = (
-            Team.DEFENSE if training_team.strip().lower() == "defense" else Team.OFFENSE
-        )
-    if "offensive_three_seconds" in config and "offensive_three_seconds_enabled" not in config:
-        config["offensive_three_seconds_enabled"] = bool(config.pop("offensive_three_seconds"))
-    if "allow_dunks" not in config:
-        # Historical JAX checkpoints were trained with the trainer default
-        # allow_dunks=True but did not persist that key. Preserve JAX behavior
-        # instead of falling back to the base env constructor default False.
-        config["allow_dunks"] = True
+    from basketworld_jax.fast_mode import checkpoint_environment_params
+    try:
+        config = checkpoint_environment_params(metadata)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     trainer_config = dict(metadata.get("trainer_config", {}) or {})
     policy_spec = dict(metadata.get("policy_spec", {}) or {})
     last_metrics = dict(metadata.get("last_metrics", {}) or {})
-    current_phi_beta = None
-    for beta_metric in ("phi_beta", "phi_beta_mean", "offense_phi_beta_mean"):
-        if beta_metric not in last_metrics:
-            continue
-        try:
-            current_phi_beta = float(last_metrics[beta_metric])
-            break
-        except Exception:
-            continue
-    config = _normalize_jax_phi_runtime_env_params(
-        config,
-        current_phi_beta=current_phi_beta,
-    )
     if bool(policy_spec.get("intent_selector_enabled", False)):
         trainer_config.setdefault("intent_selector_enabled", True)
         trainer_config.setdefault("intent_selector_mode", "integrated")
@@ -950,6 +922,8 @@ async def init_game(request: InitGameRequest):
         game_state.obs = game_state.jax_runtime.observation_dict(
             observer_is_offense=resolved_user_team != Team.DEFENSE
         )
+        # Load the small startup executables before the larger background step.
+        game_state.jax_runtime.prepare_fast_mode()
 
         def _apply_policy_pass_mode(policy_obj, mode_value: str) -> None:
             if policy_obj is None:
@@ -1471,10 +1445,14 @@ def reset_turn_state():
 def edit_situation(request: SituationRequest):
     from app.backend.situations import situation_command
     runtime = getattr(game_state, "jax_runtime", None)
-    if runtime is None:
-        raise HTTPException(status_code=400, detail="Load a JAX checkpoint first.")
     try:
-        result = situation_command(runtime, game_state, request.command, request.token, request.draft, request.frame_id)
+        if runtime is None:
+            if request.command != 'preview':
+                raise ValueError("Load a JAX checkpoint first.")
+            from app.backend.situation_analysis import recover_preview
+            result = recover_preview(request.token, request.draft)
+        else:
+            result = situation_command(runtime, game_state, request.command, request.token, request.draft, request.frame_id)
         return jsonable_encoder(result, custom_encoder={np.ndarray: lambda x: x.tolist(), np.generic: lambda x: x.item()})
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
@@ -1484,8 +1462,6 @@ def edit_situation(request: SituationRequest):
 def start_situation_analysis(request: SituationAnalysisRequest):
     from app.backend.situation_analysis import start_analysis
     runtime = getattr(game_state, "jax_runtime", None)
-    if runtime is None:
-        raise HTTPException(status_code=400, detail="Load a JAX checkpoint first.")
     try:
         return start_analysis(runtime, request)
     except ValueError as err:

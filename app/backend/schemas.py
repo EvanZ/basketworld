@@ -329,6 +329,7 @@ class RecordedAttentionRequest(BaseModel):
 
 class SituationAnalysisRequest(BaseModel):
     token: str
+    analysis_mode: Literal['possession', 'critic'] = 'possession'
     selected_player: int = Field(ge=0, le=19)
     draft: dict | None = None
     rollouts_per_action: int = Field(default=512, ge=1, le=10000)

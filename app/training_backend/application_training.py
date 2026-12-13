@@ -78,6 +78,7 @@ JAX_INAPPLICABLE_FIELDS = frozenset(
 # This is the application's training recipe. It deliberately lives in Python
 # instead of inheriting defaults by executing a user-facing shell script.
 APPLICATION_PRESET_VALUES: dict[str, Any] = {
+    "train_opponents": False,
     "action_head_mode": "pointer_targeted",
     "team_action_mode": "independent",
     "offense_action_order": "random",

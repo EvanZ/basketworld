@@ -16,7 +16,7 @@ if (import.meta.hot) {
 
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue';
-import { buildTransition, canDribble, transitionDurationMs } from '@/three/presentation';
+import { buildTransition, canDribble, DEFAULT_3D_STEP_DURATION_MS, transitionDurationMs } from '@/three/presentation';
 import { viewportOutcomeBanner } from '@/three/viewportOutcome';
 import PhysicalAppearancePanel from './PhysicalAppearancePanel.vue';
 import { DEFAULT_PHYSIQUE, migratePhysiqueSettings, validatePhysique, physiqueRosterKey, samplePhysiques } from '@/three/physique';
@@ -25,7 +25,7 @@ const props = defineProps({
   history: { type: Array, required: true }, active: Boolean, paused: Boolean,
   playbackRunning: Boolean,
   situationEditing: Boolean, situationSelected: { type: Number, default: null },
-  duration: { type: Number, default: 900 }, captureMode: Boolean,
+  duration: { type: Number, default: DEFAULT_3D_STEP_DURATION_MS }, captureMode: Boolean,
   captureProgress: { type: Number, default: 1 }, activePlayerId: Number,
   captureTimeMs: { type: Number, default: null },
   names: { type: Object, default: () => ({}) }, numbers: { type: Object, default: () => ({}) },

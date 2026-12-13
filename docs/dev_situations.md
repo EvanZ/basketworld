@@ -120,6 +120,20 @@ edit the board, then click **Compare actions**. Apply is not required. The defau
 is 512 rollouts per action; eight legal actions therefore request 4,096 rollouts.
 The seed and per-action budget are configurable.
 
+Choose **One-step critic** to compare actions without playing out a possession.
+It defaults to 32 matched samples per legal action. **Raw %** is the selected
+player’s policy probability when decoded first, as on the court. **Critic
+estimate** averages the selected team’s scaled training reward for the step
+plus the checkpoint discount times its value of the resulting board. A change
+of possession switches the value head for that same team. A true episode end
+contributes only the immediate reward. The interval measures sampling variation
+across simulated steps. The **Possession rollout** report also shows a sortable
+**First-step critic** column beside **Point differential**. Both means use the
+same completed, matched rollout seeds. The critic evaluates the actual first
+transition of each rollout and can value later possessions. Point differential
+stops at the end of the current possession. Compare their rankings to see
+where the critic and possession outcomes agree.
+
 Only the selected player's first action is forced. Other players follow their
 loaded policies, and all later actions are policy-controlled through the current
 possession, including offensive rebounds. This is equal-budget Monte Carlo

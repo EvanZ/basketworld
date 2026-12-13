@@ -1,4 +1,5 @@
 from __future__ import annotations
+from basketworld_jax.train.evolving_opponents import EvolvingOpponents, validate_evolving_config
 
 from basketworld_jax.train.roster_pfsp import RosterPFSP, DEFAULTS as ROSTER_PFSP_DEFAULTS, config_values as roster_pfsp_config
 from basketworld_jax.roster_sampling import (training_league, compile_league, evaluation_static, flush_roster_metrics, roster_contract, validate_roster_resume, METRICS as ROSTER_METRICS)
@@ -145,6 +146,7 @@ from basketworld_jax.train.runtime import (
     build_compiled_rollout_runner,
     build_jitted_actor_critic_runner,
     build_jitted_ppo_update_runner,
+    build_grouped_opponent_update_runner,
     build_jitted_selector_update_runner,
     concatenate_rollout_outputs,
     serialize_eval_trace,
@@ -1672,6 +1674,7 @@ def parse_args(argv=None):
 
 def _config_category(dest: str) -> str:
     prefixes = (
+        ("train_opponents", "Opponent sampling"),
         ("intent_", "Intent learning"),
         ("rebound_", "Rebounding"),
         ("pass_", "Passing"),
@@ -1813,6 +1816,10 @@ def _values_match(actual: Any, expected: Any) -> bool:
 
 
 def validate_train_args(args) -> None:
+    try:
+        validate_evolving_config(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     try:
         args._league_snapshot = training_league(args)
     except (ValueError, OSError) as exc:
@@ -3308,6 +3315,21 @@ def _validate_resume_checkpoint_payload(
     spec: ActorCriticSpec,
     args,
 ) -> None:
+    saved_mode = bool((payload.get('resolved_training_config') or {}).get('train_opponents', False))
+    if saved_mode != bool(getattr(args, 'train_opponents', False)):
+        raise SystemExit('Cannot change Train opponents too when resuming a run.')
+    if saved_mode:
+        pool = payload.get('opponent_pool_state') or {}
+        required = ('evolving_state', 'cache_state', 'candidate_infos', 'candidate_params',
+                    'assignments', 'deterministic_modes', 'rng_state')
+        if any(pool.get(name) is None for name in required):
+            raise SystemExit('Resume checkpoint lacks complete evolving opponent training state.')
+        if (getattr(args, 'opponent_pool_sampling', 'recency') == 'pfsp'
+                and pool.get('pfsp_state') is None):
+            raise SystemExit('Resume checkpoint lacks evolving opponent PFSP evidence.')
+        if any(role not in pool['assignments'] or np.any(np.asarray(pool['assignments'][role]) < 0)
+               for role in TRAINING_ROLES):
+            raise SystemExit('Resume checkpoint has invalid evolving opponent assignments.')
     try:
         validate_roster_resume(payload, args)
     except ValueError as exc:
@@ -3498,6 +3520,12 @@ def _save_training_checkpoint(
         checkpoint_dir,
         update_index=int(update_index),
     )
+    from basketworld_jax.fast_mode import prepare_checkpoint_fast_mode
+    try:
+        prepare_checkpoint_fast_mode(payload)
+    except Exception as exc:
+        # Cache availability must not prevent preserving training progress.
+        print(f"[Fast Mode] Could not prepare UI cache: {exc}", flush=True)
     save_checkpoint(numbered_path, payload)
     save_checkpoint(latest_path, payload)
     if getattr(args, '_league_snapshot', None) is not None:
@@ -4893,7 +4921,7 @@ def _filter_mlflow_train_metrics(
         for key, value in metrics.items()
         if not retired_scoring_metric(key)
         and not artifact_scoring_metric(key)
-        and key != "scoring_diagnostics"
+        and key not in {"scoring_diagnostics", "evolving_opponents"}
     }
     if profile == "full":
         return dict(metrics)
@@ -7792,7 +7820,8 @@ def run_training_loop(args) -> dict[str, Any]:
         jax, jnp, spec, game_clock_mode=game_clock_mode
     )
     frozen_rollout_runner = build_compiled_frozen_opponent_rollout_runner(
-        jax, jnp, spec, game_clock_mode=game_clock_mode
+        jax, jnp, spec, game_clock_mode=game_clock_mode,
+        train_opponents=bool(getattr(args, "train_opponents", False))
     )
     frozen_eval_runner = build_compiled_frozen_opponent_eval_runner(
         jax, jnp, spec, game_clock_mode=game_clock_mode
@@ -8382,6 +8411,18 @@ def run_training_loop(args) -> dict[str, Any]:
                 f"{continuation_pool_info.get('run_id') if continuation_pool_info else ''}."
             )
 
+    evolving = None
+    evolving_update_runner = (
+        build_grouped_opponent_update_runner(jax, jnp, spec, trainer_config)
+        if getattr(args, "train_opponents", False) else None
+    )
+    if getattr(args, 'train_opponents', False) and not resume_checkpoint:
+        opponent_candidates.clear()
+        opponent_candidates.append({'params': params, 'info': {
+            'pfsp_id': 'evolving_initial_u0', 'update_index': 0,
+            'source': 'in_memory_snapshot', 'candidate_kind': 'self_snapshot',
+            'cache_added_update': 0, 'cache_admitted_update': 0, 'opponent_pool_eligible': True}})
+        opponent_assignments = {role: jnp.zeros_like(value) for role, value in opponent_assignments.items()}
     snapshot_cache = None
     if cache_interval:
         snapshot_cache = OpponentSnapshotCache(
@@ -8399,6 +8440,16 @@ def run_training_loop(args) -> dict[str, Any]:
             ),
         )
         opponent_params = grouped_opponent_params = None
+    if getattr(args, 'train_opponents', False):
+        restored_evolving = (checkpoint_payload.get('opponent_pool_state') or {}).get('evolving_state') if resume_checkpoint else None
+        if resume_checkpoint and restored_evolving is None:
+            raise ValueError('Resume checkpoint lacks evolving opponent training state.')
+        evolving = EvolvingOpponents(snapshot_cache, opt_state,
+            jax.random.fold_in(base_key, 9400), jax=jax, jnp=jnp, restore=restored_evolving)
+        active_opponent_info = {
+            'source': 'evolving_pool', 'candidate_count': len(opponent_candidates),
+            'latest_update_index': max(c['info']['update_index'] for c in opponent_candidates),
+        }
     cached_candidate_params = None
     cached_candidate_count = -1
     roster_matchmaker = None
@@ -8635,6 +8686,9 @@ def run_training_loop(args) -> dict[str, Any]:
                         selector_min_play_steps,
                         single_episode_rollout,
                         float(opponent_deterministic_episode_prob),
+                        (jnp.asarray([evolving.states[c['info']['pfsp_id']]['version']
+                                      for c in opponent_candidates] + [0] * (snapshot_cache.capacity - len(opponent_candidates)))
+                         if evolving is not None else None),
                     )
                 elif grouped_opponent_params is not None:
                     role_rollouts[role] = grouped_rollout_runner(
@@ -8722,6 +8776,9 @@ def run_training_loop(args) -> dict[str, Any]:
                     role: role_rollouts[role].final_opponent_deterministic_episode
                     for role in TRAINING_ROLES
                 }
+            opponent_training_rollouts = role_rollouts
+            if evolving is not None:
+                evolving.observe(role_rollouts)
             rollout_elapsed_ns = perf_counter_ns() - rollout_start_ns
             role_rollouts = {
                 role: _apply_task_reward_scale_to_rollout(
@@ -9054,6 +9111,9 @@ def run_training_loop(args) -> dict[str, Any]:
                 ppo_update_key,
                 entropy_coef,
             )
+            if evolving is not None:
+                evolving.train(opponent_training_rollouts, trainer_config, evolving_update_runner,
+                    entropy_coef, update_idx, task_reward_scale)
             selector_update_metrics: dict[str, Any] = {}
             if (
                 selector_update_runner is not None
@@ -9295,6 +9355,14 @@ def run_training_loop(args) -> dict[str, Any]:
             )
             if intent_disc_metrics:
                 last_metrics.update(intent_disc_metrics)
+            if evolving is not None:
+                # Branch diagnostics live in structured status and recovery state,
+                # rather than creating new MLflow series for each admission.
+                pfsp_sampling_metrics = {
+                    key: value for key, value in pfsp_sampling_metrics.items()
+                    if not key.startswith("pfsp/")
+                    and not (key.startswith("opponent_cache/") and key.count("/") > 1)
+                }
             last_metrics.update(pfsp_sampling_metrics)
             if active_opponent_info is not None:
                 last_metrics["opponent_update_index"] = int(
@@ -9874,7 +9942,9 @@ def run_training_loop(args) -> dict[str, Any]:
 
             last_completed_update = int(update_idx)
             if snapshot_cache is not None:
-                admission = snapshot_cache.advance(
+                admission = (evolving.advance(
+                    update=update_idx, assignments=opponent_assignments, params=params, opt_state=opt_state
+                ) if evolving is not None else snapshot_cache.advance(
                     update=update_idx,
                     assignments=opponent_assignments,
                     snapshot_params=(
@@ -9882,11 +9952,13 @@ def run_training_loop(args) -> dict[str, Any]:
                         if update_idx == 1 or update_idx % cache_interval == 0
                         else None
                     ),
-                )
+                ))
+                if evolving is not None:
+                    last_metrics["evolving_opponents"] = evolving.rows()
                 if admission is not None:
                     print(f"[opponent-cache] {json.dumps(admission, sort_keys=True)}")
                 active_opponent_info = {
-                    "source": "snapshot_cache",
+                    "source": "evolving_pool" if evolving is not None else "snapshot_cache",
                     "candidate_count": len(opponent_candidates),
                     "latest_update_index": max(
                         (
@@ -9985,6 +10057,8 @@ def run_training_loop(args) -> dict[str, Any]:
                     if pinned_opponent_pool_enabled or roster_matchmaker is not None
                     else None
                 )
+                if evolving is not None:
+                    opponent_pool_checkpoint_state['evolving_state'] = evolving.payload()
                 if roster_matchmaker is not None:
                     opponent_pool_checkpoint_state = dict(opponent_pool_checkpoint_state or {'enabled': False})
                     opponent_pool_checkpoint_state['roster_pfsp_state'] = roster_matchmaker.payload()

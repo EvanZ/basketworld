@@ -124,3 +124,6 @@ app/frontend/public/roundball-rock.wav
 
 # Local saved Situation action comparisons.
 var/situation_analyses/
+
+# Local JAX executables prepared for interactive Fast Mode.
+var/jax_compilation_cache/

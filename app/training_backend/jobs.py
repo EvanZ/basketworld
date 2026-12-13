@@ -14,7 +14,7 @@ from basketworld_jax.leagues import LEAGUE_TRAINING_AVAILABLE, UNAVAILABLE_MESSA
 from app.training_backend.database import TrainingRepository, utc_now
 from app.training_backend.models import RunStatus, TrainingRunConfig
 from app.training_backend.presets import build_halfcourt_multi_possession_preview, _historical_updates
-from app.training_backend.application_training import resolve_run_training_config
+from app.training_backend.application_training import resolve_run_training_config, load_application_config_schema
 from basketworld_jax.checkpoints import CHECKPOINT_VERSION, load_checkpoint_metadata
 from basketworld_jax.provenance import (
     capture_source_provenance,
@@ -117,7 +117,7 @@ class JobManager:
             }
         )
 
-    def preview(self, config: TrainingRunConfig, *, run_id: str | None = None):
+    def preview(self, config: TrainingRunConfig, *, run_id: str | None = None, league_source_run_id: str | None = None):
         preview = build_halfcourt_multi_possession_preview(
             config=config,
             run_id=run_id or str(uuid4()),
@@ -126,8 +126,12 @@ class JobManager:
         )
 
         if config.league_reference:
-            LeagueLibrary(self.repository, self.settings.data_dir).load(
-                config.league_reference, environment=resolve_run_training_config(tuple(preview.argv)))
+            library = LeagueLibrary(self.repository, self.settings.data_dir)
+            environment = resolve_run_training_config(tuple(preview.argv))
+            if league_source_run_id:
+                library.restore_for_run(config.league_reference, league_source_run_id, environment=environment)
+            else:
+                library.load(config.league_reference, environment=environment)
         return preview
 
     def create_and_launch(
@@ -135,16 +139,21 @@ class JobManager:
         *,
         config: TrainingRunConfig,
         idempotency_key: str,
+        restart_of: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             existing = self.repository.get_run_by_idempotency_key(idempotency_key)
             if existing is not None:
                 return existing
+            # A resume marker belongs to the source run, not a new run copied
+            # from its configuration. Preserve the actual entropy schedule.
+            config = config.model_copy(update={'resume_entropy_coefficient': None})
             if config.league_reference and not LEAGUE_TRAINING_AVAILABLE:
                 raise RuntimeError(UNAVAILABLE_MESSAGE)
             self._require_available_worker_slot('')
             run_id = str(uuid4())
-            preview = self.preview(config, run_id=run_id)
+            source_id = restart_of['run_id'] if restart_of else None
+            preview = self.preview(config, run_id=run_id, league_source_run_id=source_id)
             # Freeze new defaults in saved configs so future copies/resumes do
             # not depend on a later application recipe.
             resolved = resolve_run_training_config(tuple(preview.argv))
@@ -161,8 +170,14 @@ class JobManager:
                 }
             )
             if config.league_reference:
-                LeagueLibrary(self.repository, self.settings.data_dir).pin_for_run(
-                    config.league_reference, run_id, environment=resolved)
+                if source_id:
+                    source = self.settings.data_dir / 'runs' / source_id / 'league.json'
+                    target = self.settings.data_dir / 'runs' / run_id / 'league.json'
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(source.read_bytes())
+                else:
+                    LeagueLibrary(self.repository, self.settings.data_dir).pin_for_run(
+                        config.league_reference, run_id, environment=resolved)
             now = utc_now()
             created = self.repository.create_run(
                 {
@@ -182,7 +197,7 @@ class JobManager:
                     "status_file": preview.status_file,
                     "log_file": preview.log_file,
                     "provenance_json": json.dumps(
-                        {"schema_version": 1, "launches": []}, sort_keys=True
+                        {"schema_version": 1, "launches": [], **({"restart_of": restart_of} if restart_of else {})}, sort_keys=True
                     ),
                 }
             )
@@ -208,6 +223,39 @@ class JobManager:
                     message=str(exc),
                 )
                 return failed
+
+    def restart(self, run_id: str, *, idempotency_key: str) -> dict[str, Any]:
+        """Launch fresh training using saved settings, without restoring state."""
+        with self._lock:
+            key = f'restart:{run_id}:{idempotency_key}'
+            existing = self.repository.get_run_by_idempotency_key(key)
+            if existing is not None:
+                return existing
+            source = self._require_status(run_id, {'paused', 'stopped', 'failed', 'completed'})
+            if _process_matches(source.get('pid'), source.get('process_start_token')):
+                raise RuntimeError('Wait for the original training worker to exit before restarting.')
+            if source.get('provenance', {}).get('exploiter_experiment'):
+                raise RuntimeError('Restart from scratch is available for ordinary training runs, not exploiter branches.')
+            config = TrainingRunConfig.model_validate(source['config'])
+            # Preserve effective launch settings, including defaults that have
+            # since changed. Internal restore/storage flags never become overrides.
+            effective = resolve_run_training_config(tuple(source['command']))
+            editable = {field['name'] for field in load_application_config_schema(str(self.settings.repo_root))
+                        if field.get('editable') and not field.get('internal')}
+            overrides = {name: value for name, value in effective.items()
+                         if name in editable and value is not None and value != []}
+            overrides.update(config.overrides)
+            config = config.model_copy(update={
+                'name': source['name'][:112] + ' restart',
+                'overrides': overrides, 'resume_entropy_coefficient': None,
+            })
+            origin = {'run_id': run_id, 'name': source['name'],
+                      'mlflow_run_id': source.get('mlflow_run_id'),
+                      'update': source['current_update']}
+            restarted = self.create_and_launch(config=config, idempotency_key=key, restart_of=origin)
+            self._event(restarted['id'], 'restarted_from', payload=origin,
+                        message='Restarted from scratch using the source run configuration.')
+            return restarted
 
     def _launch(self, run: dict[str, Any]) -> dict[str, Any]:
         run_id = run["id"]
@@ -500,6 +548,14 @@ class JobManager:
             preview=preview,
             entropy_override=config.resume_entropy_coefficient,
         )
+        if config.resume_entropy_coefficient is not None:
+            expected = self._resolved_config_from_preview(preview)
+            coefficient = config.resume_entropy_coefficient
+            fixed = {'ent_coef_start': coefficient, 'ent_coef_end': coefficient,
+                     'ent_schedule': 'linear', 'entropy_decay_updates': 1}
+            if any(expected.get(key) != value for key, value in fixed.items()):
+                # Preflight verified the saved schedule matches the checkpoint.
+                config = config.model_copy(update={'resume_entropy_coefficient': None})
         added_evaluations = (event_payload or {}).get("added_historical_eval_updates", [])
         if any(update <= int(checkpoint_metadata["update_index"]) for update in added_evaluations):
             raise RuntimeError("Added Elo checkpoints must be after the saved checkpoint update.")
@@ -643,6 +699,8 @@ class JobManager:
 
         expected_roster = self._resolved_config_from_preview(preview)
         saved_roster = metadata.get("trainer_config", {})
+        if expected_roster.get("train_opponents", False) and not (metadata.get("opponent_pool_state") or {}).get("evolving_enabled"):
+            raise RuntimeError("Resume checkpoint lacks evolving opponent training state.")
         from basketworld_jax.train.roster_pfsp import DEFAULTS as roster_pfsp_defaults
         for key, default in (("roster_source", "random"), ("league_team_probability", .75), *roster_pfsp_defaults.items()):
             if saved_roster.get(key, default) != expected_roster.get(key, default):
@@ -672,6 +730,7 @@ class JobManager:
             saved_config.setdefault("opponent_pfsp_exponent", 1.0)
             saved_config.setdefault("opponent_pfsp_alpha", 0.5)
             saved_config.setdefault("opponent_pfsp_epsilon", 0.1)
+            saved_config.setdefault("train_opponents", False)
             saved_config.setdefault("opponent_snapshot_every_updates", 0)
             expected_config = self._resolved_config_from_preview(preview)
             allowed_entropy = set()
@@ -679,8 +738,13 @@ class JobManager:
                 requested = {'ent_coef_start': entropy_override, 'ent_coef_end': entropy_override,
                              'ent_schedule': 'linear', 'entropy_decay_updates': 1}
                 if any(expected_config.get(key) != value for key, value in requested.items()):
-                    raise RuntimeError('Saved entropy override does not match the requested fixed schedule.')
-                allowed_entropy = set(requested)
+                    # Older copied runs can carry a stale resume marker. It is
+                    # safe to ignore only when the actual checkpoint schedule
+                    # and requested schedule agree exactly.
+                    if any(saved_config.get(key) != expected_config.get(key) for key in requested):
+                        raise RuntimeError('Saved entropy override does not match the requested fixed schedule.')
+                else:
+                    allowed_entropy = set(requested)
             changed = [
                 key
                 for key in sorted(set(saved_config) | set(expected_config))

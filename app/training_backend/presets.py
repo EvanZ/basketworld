@@ -98,6 +98,8 @@ def build_halfcourt_multi_possession_preview(
         values["mlflow_resume_run_id"] = str(mlflow_resume_run_id)
     from basketworld_jax.train.roster_pfsp import config_values as roster_pfsp_config
     roster_pfsp_config(values)
+    from basketworld_jax.train.evolving_opponents import validate_evolving_config
+    validate_evolving_config(values)
     trainer_argv = compile_config_values(values, schema, require_editable=False)
     # Fail invalid PFSP controls at preview/save time, before launching a worker.
     from basketworld_jax.train.pfsp import probabilities

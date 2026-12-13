@@ -175,6 +175,8 @@ class TrajectoryBatch(NamedTuple):
     opponent_check_opportunities: Any = None
     learner_check_pickups: Any = None
     opponent_check_pickups: Any = None
+    opponent_training: Any = None
+    opponent_behavior_version: Any = None
 
 
 class RolloutOutput(NamedTuple):
@@ -189,6 +191,7 @@ class RolloutOutput(NamedTuple):
     rebound_diagnostic_totals: Any = None
     rebound_diagnostic_argmax_totals: Any = None
     rebound_diagnostic_sampled_totals: Any = None
+    opponent_bootstrap_values: Any = None
 
 
 class PPOBatch(NamedTuple):
@@ -305,6 +308,8 @@ class EvalTrace(NamedTuple):
     opponent_check_opportunities: Any = None
     learner_check_pickups: Any = None
     opponent_check_pickups: Any = None
+    opponent_training: Any = None
+    opponent_behavior_version: Any = None
 
 
 class DeployEvalTotals(NamedTuple):
@@ -569,6 +574,7 @@ def build_ppo_batch(
     jnp,
     *,
     intent_bonus=None,
+    eligibility_mask=None,
 ) -> PPOBatch:
     task_advantages, returns = compute_gae_and_returns(
         rollout.trajectory.rewards,
@@ -587,6 +593,11 @@ def build_ppo_batch(
         jax,
         jnp,
     )
+    if eligibility_mask is not None:
+        active_mask = active_mask * eligibility_mask
+        loss_weights = loss_weights * eligibility_mask
+        loss_denominator = (jnp.sum(active_mask * rollout.trajectory.dones)
+                            if trainer_config.ppo_completed_episodes_only else jnp.sum(active_mask))
     flat_advantages = task_advantages.reshape(-1)
     flat_active_mask = active_mask.reshape(-1).astype(jnp.float32)
     flat_loss_weights = loss_weights.reshape(-1).astype(jnp.float32)

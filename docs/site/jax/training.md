@@ -146,6 +146,11 @@ replace that opponent with:
 The opponent action choice can be stochastic or episode-stable deterministic
 argmax. See [Training operations](operations.md).
 
+For fixed or game-pinned frozen opponents, an autoregressive policy skips its
+second, greedy action sequence on steps when every policy opponent samples.
+The trainer resets finished courts and computes game-clock truncation values
+only on steps that need them. These changes apply automatically on resume.
+
 ## Scheduling
 
 The outer loop can schedule:
@@ -236,3 +241,22 @@ are saved in the configuration, checkpoint, and MLflow. See
 [shooting pressure](../physics/shooting-pressure.md#opt-in-rim-protection-and-contested-shooting-issue-84)
 for distributions, defaults, and diagnostic denominators. In the metric picker,
 **Shot defense and blocks** groups the new measurements.
+
+### Train opponents too
+
+`--train-opponents` enables independent PPO learning for sampled pool opponents,
+using each side's own trajectories. It requires multi-possession games, a positive
+`--opponent-snapshot-every-updates`, and `--opponent-pool-size` of at least two.
+Start from scratch with one initial opponent copied from the main policy; subsequent
+admissions also copy the main policy and matching optimizer. Each branch retains
+its learned state when selected again. Shared schedules use the main update clock.
+This mode requires sampled actions and game-pinned matchmaking. Intent learning,
+selector training, fixed opponents, and the separate `--grouped-opponent-sampling`
+matchmaking option are incompatible. Recovery checkpoints restore the full live pool;
+ordinary historical Elo uses immutable main-policy checkpoints.
+
+The trainer groups courts that share an opponent for inference and batches PPO
+updates for branches with equal padded sample counts. Each court keeps its own
+random key, and each branch normalizes advantages over its own eligible plays
+from both rollout banks. These optimizations apply automatically to new and
+resumed two-sided runs.

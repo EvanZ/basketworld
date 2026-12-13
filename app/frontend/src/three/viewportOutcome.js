@@ -12,9 +12,11 @@ export function viewportOutcomeBanner(plan, progress) {
     if (t < .52) return null;
     const shot = plan.shot;
     if (shot.blocked) return { kind: 'blocked', text: 'Blocked', playerId: shot.blocker };
+    const shotLabel = { dunk: 'Dunk', layup: 'Layup' }[shot.kind]
+      ?? ((shot.is_three ?? shot.isThree) ? '3PT' : '2PT');
     return {
       kind: shot.success ? 'made' : 'missed',
-      text: `${shot.success ? 'Made' : 'Missed'} ${shot.is_three ?? shot.isThree ? '3PT' : '2PT'}`,
+      text: `${shot.success ? 'Made' : 'Missed'} ${shotLabel}`,
       playerId: shot.shooter,
     };
   }

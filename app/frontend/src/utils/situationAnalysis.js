@@ -10,7 +10,7 @@ export function analysisContext({ state, draft, selected, token, playerDetermini
   return JSON.stringify([token, selected, draft, playerDeterministic, opponentDeterministic, current]);
 }
 export function actionLabel(action, metadata) {
-  const directions = ['E', 'NE', 'NW', 'W', 'SW', 'SE'];
+  const directions = ['S', 'SE', 'NE', 'N', 'NW', 'SW'];
   if (action === 0) return 'Stay';
   if (action === 7) return 'Shoot';
   if (action < 7) return `Move ${directions[action - 1]}`;

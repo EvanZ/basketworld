@@ -18,7 +18,7 @@ import { loadLeagueRosters, initGame, initTemplateSandbox, stepGame, saveEpisode
 import { resetStatsStorage } from './services/stats';
 import { startEpisodeExport } from './services/api';
 import { actionAnimationFrameCount, actionAnimationTiming, hexDistance } from './utils/actionAnimationTiming';
-import { transitionDurationMs } from './three/presentation';
+import { DEFAULT_3D_STEP_DURATION_MS, transitionDurationMs } from './three/presentation';
 import { playerSurnameForId } from './utils/playerIdentity';
 import { hydrateEpisodeSkillMetadata } from './utils/episodeSkillMetadata';
 import {
@@ -805,6 +805,7 @@ const controlsRef = ref(null);
 const tabsMountEl = ref(null);
 const attentionMountEl = ref(null);
 const gameBoardRef = ref(null);
+const threeBoardActive = computed(() => Boolean(gameBoardRef.value?.isThreeActive()));
 const phiRef = vueRef(null);
 
 // Player AI pre-selects actions for the user-controlled team; the opponent
@@ -813,12 +814,16 @@ const aiMode = ref(true);
 const playerDeterministic = ref(false);
 const opponentDeterministic = ref(true);
 const showOpponentActions = ref(false);
-const fastSelfPlayMode = ref(false);
+const fastSelfPlayMode = ref(true);
 const fastSelfPlayWarming = ref(false);
 // Target wall-clock interval between visible self-play steps. The loop below
 // subtracts request/render work so 1,000 ms means one second per step, rather
 // than one second plus backend compute time.
-const selfPlayStepIntervalMs = ref(250);
+const selfPlaySpeedOverrideMs = ref(null);
+const selfPlayStepIntervalMs = computed({
+  get: () => selfPlaySpeedOverrideMs.value ?? (threeBoardActive.value ? DEFAULT_3D_STEP_DURATION_MS : 250),
+  set: value => { selfPlaySpeedOverrideMs.value = value; },
+});
 const activeFastSelfPlay = ref(false);
 const fastSelfPlayActive = computed(() => activeFastSelfPlay.value && (selfPlayStarting.value || isSelfPlaying.value));
 let fastSelfPlayStatusPollTimer = null;
@@ -1695,7 +1700,11 @@ const episodeEncoding = ref(false);
 const reboundProgressForCapture = ref(1);
 const showEndGameOutcomeForCapture = ref(true);
 const BASE_STEP_DURATION_MS = 900;
-const gifStepDurationMs = ref(BASE_STEP_DURATION_MS);
+const replaySpeedOverrideMs = ref(null);
+const gifStepDurationMs = computed({
+  get: () => replaySpeedOverrideMs.value ?? (threeBoardActive.value ? DEFAULT_3D_STEP_DURATION_MS : BASE_STEP_DURATION_MS),
+  set: value => { replaySpeedOverrideMs.value = value; },
+});
 const gifWidthPx = ref(960);
 const gifAnimationDetail = ref('standard');
 const episodeExportFormat = ref('mp4');
@@ -4633,7 +4642,7 @@ onBeforeUnmount(() => {
           :capture-time-ms="threeTimeForCapture"
           :game-history="boardGameHistory"
           :situation-editing="!!situationDraft" :situation-selected="situationSelected"
-          @situation-select="situationSelected = $event" @situation-place="placeSituationPlayer"
+          @situation-select="situationSelected = $event; if (!situationDiagnostics) scheduleSituationPreview()" @situation-place="placeSituationPlayer"
           :show-ghost-trails="showGhostTrails"
           :player-ai="aiMode"
           :player-deterministic="playerDeterministic"
@@ -4699,7 +4708,7 @@ onBeforeUnmount(() => {
               :playing="isSelfPlaying || selfPlayStarting"
               :can-play="aiMode"
               :disabled="isLoading || isStepRunning || isBallHolderUpdating || (isReplaying && !isReplayPaused) || ((isManualStepping || isReplaying) && !gameState.situation_frame_id) || transportBusy || isEvaluating || isPolicySwapping || templateSandboxMode || disableTransitionsForCapture"
-              @select="situationSelected = $event" @command="handleSituation"
+              @select="situationSelected = $event; if (!situationDiagnostics) scheduleSituationPreview()" @command="handleSituation"
               @step="handleActionsSubmitted({})" @play="handleSelfPlayButton" @pause="stopSelfPlay" />
           </template>
         </GameBoard>
@@ -4867,7 +4876,7 @@ onBeforeUnmount(() => {
               v-model.number="selfPlayStepIntervalMs"
               type="range"
               min="0"
-              max="1000"
+              max="2400"
               step="50"
               aria-label="Self-play speed"
             >

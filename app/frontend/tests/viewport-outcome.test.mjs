@@ -8,6 +8,17 @@ const source = (await readFile(new URL('../src/three/viewportOutcome.js', import
   .replace('../utils/outcomeBanners.js', utilUrl);
 const { viewportOutcomeBanner } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 
+test('shot banners name the animated finish for both makes and misses', () => {
+  for (const [kind, is_three, label] of [
+    ['dunk', false, 'Dunk'], ['layup', false, 'Layup'], ['jump', false, '2PT'], ['jump', true, '3PT'],
+  ]) {
+    for (const success of [true, false]) {
+      const plan = { shot: { kind, is_three, success, shooter: 0 } };
+      assert.equal(viewportOutcomeBanner(plan, .52).text, `${success ? 'Made' : 'Missed'} ${label}`);
+    }
+  }
+});
+
 test('shot result appears at contact, then rebound appears at possession', () => {
   const plan = { shot: { shooter: 1, is_three: true, success: false }, rebound: { winner: 3 },
     state: { last_action_results: { rebound: { winner: 3, defensive: true } } } };

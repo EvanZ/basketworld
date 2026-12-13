@@ -7,6 +7,7 @@ from basketworld_jax.block_metrics import (
 
 from basketworld_jax.shot_defense_metrics import SHOT_DEFENSE_SHAPE, build_shot_defense_diagnostics, summarize_shot_defense_diagnostics
 
+from functools import partial
 from time import perf_counter_ns
 from typing import Any, Sequence
 
@@ -70,6 +71,7 @@ from basketworld_jax.env.minimal import (
     zero_rebound_diagnostic_totals_like,
 )
 from basketworld_jax.models import (
+    TEAM_ACTION_MODE_AUTOREGRESSIVE,
     ActorCriticSpec,
     actor_critic_forward,
     apply_action_mask,
@@ -1978,8 +1980,56 @@ def build_compiled_rollout_runner(
     return jax.jit(_runner, static_argnums=(4,))
 
 
+def _grouped_court_inference(run_one, bank, slots, inputs, slot_count, jax, jnp):
+    """Share a policy's weights across up to eight courts, preserving input RNG keys."""
+    courts = slots.size
+    width = 8
+    order = jnp.argsort(slots, stable=True)
+    counts = jnp.bincount(slots, length=slot_count)
+    starts = jnp.cumsum(counts) - counts
+    blocks = (counts + width - 1) // width
+    block_starts = jnp.cumsum(blocks) - blocks
+    owners = slots[order]
+    packed = block_starts[owners] * width + jnp.arange(courts) - starts[owners]
+
+    # Each occupied slot wastes at most width - 1 positions in its last block.
+    max_blocks = (courts + min(slot_count, courts) * (width - 1)) // width
+    indices = jnp.zeros(max_blocks * width, jnp.int32).at[packed].set(order)
+    court_groups = indices.reshape(max_blocks, width)
+    weights = jax.tree.map(lambda x: x[slots[court_groups[:, 0]]], bank)
+    group_inputs = jax.tree.map(lambda x: x[court_groups], inputs)
+    shared_forward = jax.vmap(run_one, in_axes=(None,) + (0,) * len(inputs))
+    predictions = jax.vmap(shared_forward)(weights, *group_inputs)
+    original_order = jnp.zeros_like(order).at[order].set(packed)
+    return jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:])[original_order], predictions)
+
+
+def _reset_finished_courts(static, state, keys, modes, done, jax, jnp):
+    """Keep each finished court's original reset key and roster sampling history."""
+    courts = done.size
+    limit = min(8, courts)
+
+    def sparse(_):
+        indices = jnp.nonzero(done, size=limit, fill_value=courts)[0]
+        safe = jnp.minimum(indices, courts - 1)
+        previous = jax.tree.map(lambda x: x[safe], state)
+        reset = reset_batch_minimal(static, keys[safe], jax, jnp, roster_state=previous, opponent_modes=modes[safe])
+        return jax.tree.map(lambda x, y: x.at[indices].set(y, mode="drop"), state, reset)
+
+    def dense(_):
+        reset = reset_batch_minimal(static, keys, jax, jnp, roster_state=state, opponent_modes=modes)
+        return replace_done_states(state, reset, done, jnp)
+
+    count = jnp.sum(done)
+    return jax.lax.cond(
+        count == 0, lambda _: state,
+        lambda _: jax.lax.cond(count <= limit, sparse, dense, operand=None),
+        operand=None,
+    )
+
+
 def build_compiled_frozen_opponent_rollout_runner(
-    jax, jnp, spec: ActorCriticSpec, *, game_clock_mode: bool = False
+    jax, jnp, spec: ActorCriticSpec, *, game_clock_mode: bool = False, train_opponents: bool = False
 ):
     step_batch = step_batch_game_clock if game_clock_mode else step_batch_minimal
 
@@ -1999,6 +2049,7 @@ def build_compiled_frozen_opponent_rollout_runner(
         selector_min_play_steps=3,
         single_episode_rollout=False,
         opponent_deterministic_episode_prob=0.0,
+        opponent_versions=None,
     ):
         training_ids, opponent_ids = resolve_team_player_ids(static, jax, jnp)
         n_players = int(static.role_encoding.shape[0])
@@ -2015,14 +2066,11 @@ def build_compiled_frozen_opponent_rollout_runner(
             opponent_action_mask,
             opponent_intent_context,
             opponent_assignment,
+            deterministic_episode,
             ball_holder,
             key,
         ):
             safe_assignment = jnp.clip(opponent_assignment, 0, candidate_count - 1)
-            selected_params = jax.tree_util.tree_map(
-                lambda leaf: leaf[safe_assignment],
-                opponent_params_by_candidate,
-            )
             env_keys = jax.random.split(key, batch_size)
 
             def _run_one(
@@ -2033,6 +2081,8 @@ def build_compiled_frozen_opponent_rollout_runner(
                 intent_gate,
                 state_ball_holder,
                 env_key,
+                *,
+                generate_greedy=not train_opponents,
             ):
                 out = run_actor_critic(
                     candidate_params,
@@ -2048,11 +2098,16 @@ def build_compiled_frozen_opponent_rollout_runner(
                     },
                     ball_holder=state_ball_holder[None],
                     controlled_player_ids=opponent_ids,
+                    include_rebound_critic=train_opponents and bool(spec.rebound_critic_enabled),
+                    generate_deterministic_actions=generate_greedy,
                 )
+                if train_opponents:
+                    return {name: out[name][0] for name in (
+                        "sampled_actions", "deterministic_actions", "selected_log_probs",
+                        "action_order", "values", "rebound_values")}
                 return out["sampled_actions"][0], out["deterministic_actions"][0]
 
-            return jax.vmap(_run_one)(
-                selected_params,
+            inputs = (
                 opponent_flat_obs,
                 opponent_action_mask,
                 opponent_intent_context["intent_index"],
@@ -2060,6 +2115,21 @@ def build_compiled_frozen_opponent_rollout_runner(
                 ball_holder,
                 env_keys,
             )
+            if train_opponents and batch_size >= 8:
+                return _grouped_court_inference(
+                    _run_one, opponent_params_by_candidate, safe_assignment, inputs, candidate_count, jax, jnp
+                )
+            weights = jax.tree.map(lambda leaf: leaf[safe_assignment], opponent_params_by_candidate)
+            if not train_opponents and spec.team_action_mode == TEAM_ACTION_MODE_AUTOREGRESSIVE:
+                # A deterministic court needs its own greedy autoregressive sequence.
+                # When all policy opponents sample, the second decode is unused.
+                return jax.lax.cond(
+                    jnp.any(deterministic_episode & (opponent_assignment >= 0)),
+                    lambda _: jax.vmap(_run_one)(weights, *inputs),
+                    lambda _: jax.vmap(partial(_run_one, generate_greedy=False))(weights, *inputs),
+                    operand=None,
+                )
+            return jax.vmap(_run_one)(weights, *inputs)
 
         def _scan_step(carry, _):
             (
@@ -2161,16 +2231,15 @@ def build_compiled_frozen_opponent_rollout_runner(
                 controlled_player_ids=training_ids,
                 generate_deterministic_actions=False,
             )
-            sampled_candidate_actions, deterministic_candidate_actions = (
-                _sample_candidate_opponent_actions(
-                    opponent_flat_obs,
-                    opponent_action_mask,
-                    opponent_intent_context,
-                    opponent_assignment,
-                    policy_state.ball_holder,
-                    opponent_key,
-                )
+            opponent_out = _sample_candidate_opponent_actions(
+                opponent_flat_obs, opponent_action_mask, opponent_intent_context,
+                opponent_assignment, opponent_deterministic_episode, policy_state.ball_holder, opponent_key,
             )
+            if train_opponents:
+                sampled_candidate_actions = opponent_out["sampled_actions"]
+                deterministic_candidate_actions = opponent_out["deterministic_actions"]
+            else:
+                sampled_candidate_actions, deterministic_candidate_actions = opponent_out
             uniform_opponent_actions = sample_uniform_legal_actions_jax(
                 opponent_action_mask,
                 uniform_opponent_key,
@@ -2204,15 +2273,21 @@ def build_compiled_frozen_opponent_rollout_runner(
                 jax,
                 jnp,
             )
-            truncation_bootstrap_values = _truncation_bootstrap_values(
-                static,
-                env_out.state,
-                env_out.truncated,
-                params,
-                spec,
-                game_clock_mode=game_clock_mode,
-                jnp=jnp,
-            )
+            def learner_truncation(_):
+                return _truncation_bootstrap_values(
+                    static, env_out.state, env_out.truncated, params, spec,
+                    game_clock_mode=game_clock_mode, jnp=jnp,
+                )
+
+            def zero_bootstrap(_):
+                return jnp.zeros_like(env_out.truncated, dtype=jnp.float32)
+
+            if game_clock_mode:
+                truncation_bootstrap_values = jax.lax.cond(
+                    jnp.any(env_out.truncated), learner_truncation, zero_bootstrap, operand=None
+                )
+            else:
+                truncation_bootstrap_values = learner_truncation(None)
             game_clock_metrics = _game_clock_transition_metrics(
                 static,
                 policy_state,
@@ -2227,9 +2302,11 @@ def build_compiled_frozen_opponent_rollout_runner(
                 opponent_deterministic_episode_prob,
                 (batch_size,),
             )
-            reset_state = reset_batch_minimal(static, reset_keys, jax, jnp, roster_state=env_out.state, opponent_modes=next_opponent_deterministic_episode_sample)
             reset_done = env_out.done & (~jnp.asarray(single_episode_rollout).astype(jnp.bool_))
-            next_state = replace_done_states(env_out.state, reset_state, reset_done, jnp)
+            next_state = _reset_finished_courts(
+                static, env_out.state, reset_keys, next_opponent_deterministic_episode_sample,
+                reset_done, jax, jnp,
+            )
             # PFSP distributions are conditional on the mode pinned for the
             # NEXT game. A one-dimensional legacy distribution is unchanged.
             sampled_assignment = sample_pinned_opponent_assignment(
@@ -2289,7 +2366,7 @@ def build_compiled_frozen_opponent_rollout_runner(
                 jnp.zeros_like(env_out.done.astype(jnp.int8)),
             )
             transition = TrajectoryBatch(
-                roster_diagnostics=roster_transition(static, policy_state, reset_state, reset_done, next_opponent_deterministic_episode_sample, active_step, jnp),
+                roster_diagnostics=roster_transition(static, policy_state, next_state, reset_done, next_opponent_deterministic_episode_sample, active_step, jnp),
                 shot_defense_diagnostics=build_shot_defense_diagnostics(static, env_out, active_step, jnp),
                 pressure_diagnostics=build_pressure_diagnostics(static, policy_state, active_step, jnp),
                 **_terminal_scoring_diagnostics(static, env_out.state, jnp),
@@ -2444,6 +2521,42 @@ def build_compiled_frozen_opponent_rollout_runner(
                     0.0,
                 ),
             )
+            if train_opponents:
+                opponent_static = static._replace(training_player_mask=1 - static.training_player_mask, training_role_flag=-static.training_role_flag)
+                opponent_rebound = _build_rebound_auxiliary_transition(
+                    opponent_static, env_out, opponent_ids, opponent_out, active_step, jnp)
+                opponent_counterfactual = _build_rebound_counterfactual_transition(
+                    env_out, opponent_ids, active_step, jnp)
+
+                def opponent_truncation_values(_):
+                    def one_court(weights, state, truncated):
+                        return _truncation_bootstrap_values(
+                            opponent_static, jax.tree.map(lambda x: x[None], state), truncated[None],
+                            weights, spec, game_clock_mode=game_clock_mode, jnp=jnp,
+                        )[0]
+
+                    weights = jax.tree.map(lambda x: x[jnp.maximum(opponent_assignment, 0)], opponent_params_by_candidate)
+                    return jax.vmap(one_court)(weights, env_out.state, env_out.truncated)
+
+                opponent_truncation = jax.lax.cond(
+                    jnp.any(env_out.truncated), opponent_truncation_values, zero_bootstrap, operand=None
+                ) if game_clock_mode else zero_bootstrap(None)
+                transition = transition._replace(
+                    opponent_behavior_version=jnp.take(opponent_versions, jnp.maximum(opponent_assignment, 0)),
+                    opponent_training={
+                    "flat_obs": opponent_flat_obs,
+                    "policy_intent_index": opponent_intent_context["intent_index"],
+                    "policy_intent_gate": opponent_intent_context["intent_gate"],
+                    "training_role": build_opponent_role_flags_batch(static, policy_state, jnp),
+                    "action_mask": opponent_action_mask,
+                    "actions": opponent_out["sampled_actions"],
+                    "action_order": opponent_out["action_order"],
+                    "selected_log_probs": opponent_out["selected_log_probs"],
+                    "values": opponent_out["values"],
+                    "rewards": jnp.where(active_step, build_aggregated_reward_batch(opponent_static, env_out.rewards, jnp), 0.),
+                    "truncation_bootstrap_values": jnp.where(active_step, opponent_truncation, 0.),
+                    **opponent_rebound, **opponent_counterfactual,
+                })
             next_completed_pass_boundary = (
                 active_step
                 & env_out.completed_pass.astype(jnp.bool_)
@@ -2564,8 +2677,18 @@ def build_compiled_frozen_opponent_rollout_runner(
             spec,
             jnp,
         )
+        opponent_bootstrap = None
+        if train_opponents:
+            opponent_static = static._replace(training_player_mask=1 - static.training_player_mask, training_role_flag=-static.training_role_flag)
+            opponent_bootstrap = jax.vmap(lambda weights, one_state:
+                _truncation_bootstrap_values(
+                    opponent_static, jax.tree_util.tree_map(lambda x: x[None], one_state),
+                    jnp.ones((1,), dtype=jnp.bool_), weights, spec,
+                    game_clock_mode=True, jnp=jnp)[0]
+            )(jax.tree_util.tree_map(lambda x: x[jnp.maximum(final_opponent_assignment, 0)], opponent_params_by_candidate), final_state)
         return RolloutOutput(
             trajectory=trajectory,
+            opponent_bootstrap_values=opponent_bootstrap,
             final_state=final_state,
             bootstrap_values=bootstrap_values,
             final_selector_values=final_selector_values,
@@ -5598,7 +5721,10 @@ def summarize_deploy_eval_outputs(
     return metrics
 
 
-def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_config: TrainerConfig):
+def build_jitted_ppo_update_runner(
+    jax, jnp, spec: ActorCriticSpec, trainer_config: TrainerConfig, *,
+    variable_batch_sizes=False, report_metrics=True,
+):
     import optax
 
     clip_range = jnp.asarray(trainer_config.ppo_clip_range, dtype=jnp.float32)
@@ -5820,13 +5946,12 @@ def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_conf
         }
         return total_loss, metrics
 
-    def _single_epoch(params, opt_state, batch, entropy_coef):
+    def _nonempty_epoch(params, opt_state, batch, entropy_coef):
         (_, _), grads = jax.value_and_grad(_loss_fn, has_aux=True)(
             params,
             batch,
             entropy_coef,
         )
-        grad_norm = global_norm(grads, optax)
         new_params, new_opt_state = optimizer_update(
             params,
             grads,
@@ -5834,6 +5959,9 @@ def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_conf
             transform=transform,
             optax=optax,
         )
+        if not report_metrics:
+            return new_params, new_opt_state, {}
+        grad_norm = global_norm(grads, optax)
         post_update_loss, metrics = _loss_fn(new_params, batch, entropy_coef)
         metrics = {
             **metrics,
@@ -5842,7 +5970,22 @@ def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_conf
         }
         return new_params, new_opt_state, metrics
 
+    def _single_epoch(params, opt_state, batch, entropy_coef):
+        def empty_epoch(_):
+            if not report_metrics:
+                return params, opt_state, {}
+            _, metrics = _loss_fn(params, batch, entropy_coef)
+            return params, opt_state, {**metrics, "grad_norm": jnp.asarray(0., dtype=jnp.float32)}
+
+        return jax.lax.cond(
+            jnp.sum(batch.active_mask) > 0,
+            lambda _: _nonempty_epoch(params, opt_state, batch, entropy_coef),
+            empty_epoch, operand=None,
+        )
+
     def _mean_metrics(metric_steps):
+        if not report_metrics:
+            return {}
         metrics = {
             name: jnp.mean(values)
             for name, values in metric_steps.items()
@@ -5939,6 +6082,7 @@ def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_conf
 
         return _minibatch_runner
 
+    runners_by_size = {}
     compiled_batch_size: int | None = None
     compiled_runner = None
 
@@ -5948,8 +6092,12 @@ def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_conf
         entropy_coef_t = (
             default_entropy_coef
             if entropy_coef is None
-            else jnp.asarray(float(entropy_coef), dtype=jnp.float32)
+            else jnp.asarray(entropy_coef, dtype=jnp.float32)
         )
+        if variable_batch_sizes:
+            if batch_size not in runners_by_size:
+                runners_by_size[batch_size] = jax.jit(_build_minibatch_runner(batch_size, configured_minibatches))
+            return runners_by_size[batch_size](params, opt_state, batch, update_key, entropy_coef_t)
         if compiled_batch_size is None:
             compiled_batch_size = batch_size
             compiled_runner = jax.jit(
@@ -5963,6 +6111,26 @@ def build_jitted_ppo_update_runner(jax, jnp, spec: ActorCriticSpec, trainer_conf
         return compiled_runner(params, opt_state, batch, update_key, entropy_coef_t)
 
     return _runner, transform
+
+
+def build_grouped_opponent_update_runner(jax, jnp, spec, trainer_config):
+    """Batch equal-sized branches while keeping their parameters, keys and optimizers separate."""
+    update, _ = build_jitted_ppo_update_runner(
+        jax, jnp, spec, trainer_config, variable_batch_sizes=True, report_metrics=False
+    )
+
+    @jax.jit
+    def grouped(members, entropy):
+        inputs = jax.tree.map(lambda *values: jnp.stack(values), *members)
+        params, optimizers, _ = jax.vmap(update, in_axes=(0, 0, 0, 0, None))(*inputs, entropy)
+        return tuple(jax.tree.map(lambda x: x[i], (params, optimizers)) for i in range(len(members)))
+
+    def run(members, entropy):
+        if len(members) == 1:
+            return (update(*members[0], entropy)[:2],)
+        return grouped(members, entropy)
+
+    return run
 
 
 def build_jitted_selector_update_runner(

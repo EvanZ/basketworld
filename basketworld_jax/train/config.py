@@ -5,6 +5,7 @@ from basketworld_jax.shot_defense import SHOT_DEFENSE_DEFAULTS
 
 def get_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train PPO models using self-play.")
+    parser.add_argument("--train-opponents", action="store_true", help="Train opponents too: independently update sampled policies in the bounded pool.")
     parser.add_argument(
         "--grid-size", type=int, default=12, help="The size of the grid."
     )

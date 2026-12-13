@@ -87,6 +87,10 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ config, idempotency_key: idempotencyKey }),
   }),
+  restartRun: (id, idempotencyKey) => request(`/runs/${id}/restart`, {
+    method: 'POST',
+    body: JSON.stringify({ idempotency_key: idempotencyKey }),
+  }),
   resumeRun: (id, confirmProvenanceMismatch = false, additionalHistoricalEvalUpdates = [], entropyCoefficient = null) => request(`/runs/${id}/resume`, {
     method: 'POST',
     body: JSON.stringify({

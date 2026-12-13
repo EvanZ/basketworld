@@ -1,5 +1,6 @@
 // Pure presentation math. No environment RNG, policy calls, or inferred outcomes.
 export const HEX_RADIUS = 0.55;
+export const DEFAULT_3D_STEP_DURATION_MS = 1500;
 export const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 export const smooth = (v) => { const t = clamp(v); return t * t * (3 - 2 * t); };
 export const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
@@ -68,7 +69,7 @@ function creditedShotDefenders(previous, state, defense) {
 
 // Action beats need time to read independently of the movement-speed slider.
 // These durations are shared by the live clock and exported timelines.
-export function transitionDurationMs(state, baseDuration = 900) {
+export function transitionDurationMs(state, baseDuration = DEFAULT_3D_STEP_DURATION_MS) {
   const base = Math.max(120, Number(baseDuration) || 120);
   const results = state?.last_action_results || {};
   if (results.rebound || results.rebounds?.length) return Math.max(base, 3200);
@@ -134,6 +135,31 @@ export function gaitForVelocity(velocity, facing) {
   return { kind: angle < Math.PI / 4 ? 'forward' : angle > 3 * Math.PI / 4 ? 'backward' : 'shuffle', forward, lateral };
 }
 
+function stepFeet(velocity, progress, startFacing, turn) {
+  const travel = Math.hypot(velocity[0], velocity[2]);
+  const facing = startFacing + turn * progress;
+  if ((!travel && !turn) || progress >= 1) return [[0, 0, 0, facing], [0, 0, 0, facing]];
+
+  // Limit each pair to one hex and a quarter turn so the legs never cross
+  // through a half turn while one shoe is planted.
+  const pairs = Math.max(1, Math.ceil((travel - .00001) / (HEX_RADIUS * Math.sqrt(3))),
+    Math.ceil(Math.abs(turn) / (Math.PI / 2)));
+  const pair = Math.floor(progress * pairs);
+  const phase = progress * pairs - pair;
+  const gait = gaitForVelocity(velocity, startFacing + turn);
+  // The body faces local +Z, so its right foot is on local -X.
+  const lead = (gait.kind === 'idle' ? turn > 0 : gait.kind === 'shuffle' && gait.lateral > 0) ? 1 : 0;
+  // A small stationary adjustment only needs the heel to lift slightly.
+  const lift = travel ? .16 : .10 * Math.min(1, Math.abs(turn) / pairs / (Math.PI / 3));
+  return [0, 1].map(side => {
+    const swing = clamp(2 * phase - (side === lead ? 0 : 1));
+    const footProgress = (pair + smooth(swing)) / pairs;
+    const offset = footProgress - progress;
+    return [velocity[0] * offset, lift * 4 * swing * (1 - swing), velocity[2] * offset,
+      startFacing + turn * footProgress];
+  });
+}
+
 export function buildTransition(state, previous, prior = null, index = 0) {
   const end = (state?.positions || []).map((p) => point(p) ? axial(p) : [0, 0, 0]);
   const n = end.length;
@@ -185,7 +211,10 @@ export function buildTransition(state, previous, prior = null, index = 0) {
   return { state, index, start, end, basket, checkStart, checkEnd,
     looseStart: checkStart?.ball || loosePosition(previous || state), looseEnd: checkEnd?.ball || loosePosition(state), holder, nextHolder, offense, defense, assignments, shot, rebound, pass,
     facing, startFacing: facing.map((v, i) => prior?.facing[i] ?? v), key,
-    reset: Boolean(shot?.success || results.inbounds?.length || results.checks?.length || results.turnovers?.some((t) => t.reason !== 'steal')) };
+    // The backend records a check entry on every setup and pickup step.
+    // Reserve late repositioning for restarts so players can walk to the check.
+    reset: Boolean(shot?.success || results.inbounds?.length || results.checks?.some(check => check.violation)
+      || results.turnovers?.some((t) => t.reason !== 'steal')) };
 }
 
 // Shared normalized timeline for live rendering, replay, PNG, GIF and MP4.
@@ -194,16 +223,27 @@ export function sampleTransition(plan, progress, physiques = []) {
   const t = clamp(progress);
   const { shot, rebound, pass } = plan;
   const poses = plan.end.map((end, i) => {
-    let move = smooth(t / 0.85);
-    if (plan.reset) move = smooth((t - 0.84) / 0.16);
-    else if (shot?.shooter === i || shot?.blocker === i) move = smooth((t - 0.56) / 0.44);
-    else if (rebound?.winner === i) move = smooth((t - 0.4) / 0.36);
+    let moveStart = 0, moveDuration = .85;
+    if (plan.reset) { moveStart = .84; moveDuration = .16; }
+    else if (shot?.shooter === i || shot?.blocker === i) { moveStart = .56; moveDuration = .44; }
+    else if (rebound?.winner === i) { moveStart = .4; moveDuration = .36; }
+    const move = smooth((t - moveStart) / moveDuration);
     const position = mix(plan.start[i], end, move);
-    const facing = plan.startFacing[i] + angleDelta(plan.startFacing[i], plan.facing[i]) * smooth(t / 0.35);
     const velocity = end.map((v, k) => v - plan.start[i][k]);
-    const gait = gaitForVelocity(velocity, facing);
-    const moving = move > 0 && move < 1;
-    return { position, facing, gait, stride: moving ? Math.sin(t * Math.PI * Math.max(2, distance(plan.start[i], end) * 3)) * Math.sin(Math.PI * move) : 0,
+    const startFacing = plan.startFacing[i];
+    const turn = angleDelta(startFacing, plan.facing[i]);
+    const walking = velocity[0] !== 0 || velocity[2] !== 0;
+    // Walk through a turn on ordinary moves. When an event delays the walk,
+    // finish the pivot first, then step away with both feet facing the new tile.
+    const turnWhileWalking = walking && moveStart === 0;
+    const pivotDuration = Math.min(walking && moveStart > 0 ? moveStart : 1, .35 + .5 * Math.abs(turn) / Math.PI);
+    const turnProgress = turnWhileWalking ? move : smooth(t / pivotDuration);
+    const facing = startFacing + turn * turnProgress;
+    let feet;
+    if (turnWhileWalking) feet = stepFeet(velocity, move, startFacing, turn);
+    else if (walking && t >= moveStart) feet = stepFeet(velocity, move, facing, 0);
+    else feet = stepFeet([0, 0, 0], turnProgress, startFacing, turn);
+    return { position, facing, feet,
       jump: 0, gesture: null, defender: plan.defense.includes(i) };
   });
   let attachment = plan.holder;
@@ -405,7 +445,10 @@ export function blendInterruptedFrame(frame, origin, start) {
       position: pose.position.map((v, k) => v + (origin.poses[i].position[k] - start.poses[i].position[k]) * weight),
       facing: pose.facing + angleDelta(start.poses[i].facing, origin.poses[i].facing) * weight,
       jump: pose.jump + (origin.poses[i].jump - start.poses[i].jump) * weight,
-      stride: pose.stride + (origin.poses[i].stride - start.poses[i].stride) * weight,
+      feet: origin.poses[i].feet ? pose.feet.map((foot, side) => foot.map((v, k) => {
+        const from = start.poses[i].feet[side][k], to = origin.poses[i].feet[side][k];
+        return v + (k === 3 ? angleDelta(from, to) : to - from) * weight;
+      })) : pose.feet,
     })),
     ball: frame.ball.map((v, k) => v + (origin.ball[k] - start.ball[k]) * weight),
   };

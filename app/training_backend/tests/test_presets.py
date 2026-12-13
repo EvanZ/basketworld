@@ -373,3 +373,22 @@ def test_checkpoint_exponent_validation_at_preview(tmp_path, value):
     with pytest.raises(ValueError, match='exponent'):
         build_halfcourt_multi_possession_preview(config=config,
             run_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', repo_root=tmp_path, data_dir=tmp_path/'data')
+
+
+def test_evolving_opponent_mode_survives_copy_and_validates_sampled_settings(tmp_path):
+    overrides = dict(train_opponents=True, opponent_pool_size=50,
+                     opponent_snapshot_every_updates=50, enable_intent_learning=False, intent_selector_enabled=False,
+                     opponent_deterministic_episode_prob_start=0.,
+                     opponent_deterministic_episode_prob_end=0.)
+    config = TrainingRunConfig(overrides=overrides)
+    copied = TrainingRunConfig.model_validate_json(config.model_dump_json())
+    preview = build_halfcourt_multi_possession_preview(config=copied,
+        run_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', repo_root=tmp_path,
+        data_dir=tmp_path / 'data')
+    assert '--train-opponents' in preview.argv
+    assert preview.argv[preview.argv.index('--opponent-pool-size') + 1] == '50'
+    with pytest.raises(ValueError, match='sampled'):
+        build_halfcourt_multi_possession_preview(config=TrainingRunConfig(
+            overrides={**overrides, 'opponent_deterministic_episode_prob_end': .8}),
+            run_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', repo_root=tmp_path,
+            data_dir=tmp_path / 'data')

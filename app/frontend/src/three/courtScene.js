@@ -676,9 +676,20 @@ export class CourtScene {
     this.grid.visible = grid;
     for (let i = 0; i < this.players.length; i++) {
       const p = this.players[i], pose = frame.poses[i], d = p.dimensions;
-      // A little crouch during strides leaves room for planted feet without
-      // stretching either bone. At rest the neutral body has its exact height.
-      const crouch = Math.abs(pose.stride) * .045;
+      const cos = Math.cos(pose.facing), sin = Math.sin(pose.facing);
+      const footTargets = pose.feet.map(([dx, lift, dz, yaw], side) => {
+        const stance = p.legs[side].hip.x;
+        const x = dx + Math.cos(yaw) * stance;
+        const z = dz - Math.sin(yaw) * stance;
+        return new THREE.Vector3(x * cos - z * sin, d.ankleHeight + lift, x * sin + z * cos);
+      });
+      // Lower the hips enough for the supporting foot to stay on the court
+      // as the torso moves over it, keeping the avatar's leg lengths fixed.
+      const reach = d.upperLeg + d.lowerLeg - .00002;
+      const crouch = Math.max(0, ...footTargets.map((foot, side) => {
+        const horizontal = Math.hypot(foot.x - p.legs[side].hip.x, foot.z);
+        return d.hipHeight - foot.y - Math.sqrt(Math.max(0, reach ** 2 - horizontal ** 2));
+      }));
       p.root.position.set(...pose.position); p.body.position.y = pose.jump - crouch;
       p.body.rotation.set(0, pose.facing, 0);
       p.shadow.material.opacity = 1 - Math.min(.65, pose.jump * .55);
@@ -693,10 +704,8 @@ export class CourtScene {
       const handTargets = [];
       for (let side = 0; side < 2; side++) {
         const sign = side === 0 ? -1 : 1, leg = p.legs[side];
-        const stride = sign * pose.stride;
-        const speed = Math.hypot(pose.gait.forward, pose.gait.lateral) || 1;
-        const step = (d.upperLeg + d.lowerLeg) * .28;
-        const target = new THREE.Vector3(leg.hip.x + stride * step * .7 * pose.gait.lateral / speed, d.ankleHeight + crouch + Math.max(0, stride) * .1, stride * step * pose.gait.forward / speed);
+        const target = footTargets[side];
+        target.y += crouch;
         const { joint: knee, end: foot } = this.solveLimb(leg.hip, target, d.upperLeg, d.lowerLeg, new THREE.Vector3(0, 0, 1));
         const hem = leg.hip.clone().lerp(knee, .62);
         // Only draw the exposed thigh below the shorts. The hidden upper thigh
@@ -706,8 +715,10 @@ export class CourtScene {
         this.segment(leg.hem, leg.hip.clone().lerp(knee, .59), hem, .111);
         leg.knee.position.copy(knee);
         this.segment(leg.sock, foot, foot.clone().add(new THREE.Vector3(0, .16, 0)), .052);
-        leg.shoe.position.copy(foot).add(new THREE.Vector3(0, -d.ankleHeight / 2, .07));
-        const resting = new THREE.Vector3(sign * (d.shoulderWidth / 2 + .06), d.shoulderHeight - d.palmReach * .92, .1 - stride * .12);
+        const shoeYaw = pose.feet[side][3] - pose.facing;
+        leg.shoe.rotation.y = shoeYaw;
+        leg.shoe.position.copy(foot).add(new THREE.Vector3(.07 * Math.sin(shoeYaw), -d.ankleHeight / 2, .07 * Math.cos(shoeYaw)));
+        const resting = new THREE.Vector3(sign * (d.shoulderWidth / 2 + .06), d.shoulderHeight - d.palmReach * .92, .1 - target.z * .25);
         const spread = new THREE.Vector3(sign * (d.shoulderWidth / 2 + d.palmReach * .94), d.shoulderHeight - d.palmReach * .08, .12);
         const raised = new THREE.Vector3(sign * (d.shoulderWidth / 2 + d.palmReach * .18), d.shoulderHeight + d.palmReach * .96, .12);
         const contest = Math.max(pose.contest || 0, pose.contestArms?.[side] || 0);

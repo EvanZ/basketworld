@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -141,7 +142,7 @@ def capture(runtime, request):
         # live inference objects are never used by the functional evaluator.
         models = [copy.copy(model) for model in models]
         state_arrays = {field: np.asarray(getattr(branch.state, field)).copy() for field in branch.state._fields}
-        metadata = {'schema_version': 1, 'selected_player': request.selected_player,
+        metadata = {'schema_version': 1, 'analysis_mode': request.analysis_mode, 'selected_player': request.selected_player,
                     'rollouts_per_action': request.rollouts_per_action, 'seed': request.seed,
                     'action_modes': ['deterministic' if mode else 'sampled' for mode in modes],
                     'role_flags': [runtime.role_flag_offense, runtime.role_flag_defense],
@@ -171,11 +172,116 @@ def capture(runtime, request):
         return evaluator, state_arrays, metadata
 
 
+def _load_capture(analysis_id, metadata):
+    from basketworld_jax.config.environment import JaxEnvironmentConfig
+    from basketworld_jax.env.minimal import KernelState
+    from basketworld_jax.inference.policy import JAXInferenceModel
+
+    with np.load(directory(analysis_id) / 'state.npz', allow_pickle=False) as archive:
+        arrays = dict(archive)
+    digest = hashlib.sha256(b''.join(arrays[f].tobytes() for f in sorted(arrays))).hexdigest()
+    if digest != metadata['state_sha256']:
+        raise ValueError('The saved situation state has changed on disk.')
+    loaded = {}
+    models = []
+    for policy in metadata['policies']:
+        checkpoint = policy['checkpoint']
+        if not checkpoint or not Path(checkpoint).is_dir():
+            raise ValueError('The checkpoint for this saved comparison is no longer available.')
+        if checkpoint not in loaded:
+            loaded[checkpoint] = JAXInferenceModel(checkpoint)
+        model = loaded[checkpoint]
+        if any(model.metadata.get(k) != v for k, v in policy['metadata'].items()):
+            raise ValueError('The saved checkpoint has been replaced since this comparison.')
+        models.append(model)
+    jnp = models[0].jnp
+    config = JaxEnvironmentConfig.from_mapping(metadata['environment'])
+    state = KernelState(**{k: jnp.asarray(v) for k, v in arrays.items()})
+    return arrays, models, config, state
+
+
+@lru_cache(maxsize=1)
+def _preview_runtime(analysis_id):
+    from app.backend.inference_adapters import JAXInferenceAdapter
+    from app.backend.jax_dev_runtime import JaxDevRuntime
+    from app.backend.state import GameState
+    from app.backend.situations import _signature
+    from basketworld.domain import Team
+
+    metadata = json.loads((directory(analysis_id) / 'manifest.json').read_text())['metadata']
+    _, models, config, state = _load_capture(analysis_id, metadata)
+    context = json.loads(metadata['client_context'])
+    # Policies in the capture are in team A/B order, regardless of possession.
+    runtime = JaxDevRuntime(required_params={}, env_params=config.as_metadata(),
+                            unified_policy=JAXInferenceAdapter(models[0]),
+                            opponent_policy=JAXInferenceAdapter(models[1]),
+                            user_team=Team.OFFENSE, role_flag_offense=metadata['role_flags'][0],
+                            role_flag_defense=metadata['role_flags'][1])
+    runtime.state = state
+    runtime.league_roster_identity = metadata['rosters']
+    runtime._sync_environment()
+    runtime._situation = {'signature': _signature(runtime), 'editing': True,
+                          'baseline': None, 'token': context[0]}
+    game = GameState()
+    game.user_team = runtime.user_team
+    game.run_id = context[5].get('run_id')
+    game.replay_session_id = context[5].get('replay_session_id')
+    game.unified_policy_key = context[5].get('unified_policy_name')
+    game.opponent_unified_policy_key = context[5].get('opponent_unified_policy_name')
+    return runtime, game
+
+
+def recover_preview(token, draft):
+    from app.backend.situations import situation_command
+
+    for item in list_analyses():
+        metadata = item['metadata']
+        try:
+            context = json.loads(metadata.get('client_context') or 'null')
+        except (TypeError, ValueError):
+            continue
+        if not token or not isinstance(context, list) or len(context) < 6 or context[0] != token:
+            continue
+        # An edited capture cannot reconstruct the original transient history.
+        if metadata['constructed'] and draft != metadata['draft']:
+            continue
+        runtime, game = _preview_runtime(item['id'])
+        return situation_command(runtime, game, 'preview', token, draft)
+    raise ValueError('The server restarted and has no saved snapshot for this draft. Load the checkpoint to start a new situation.')
+
+
+def _recover_comparison(request):
+    """Reopen the exact prior analysis capture after a dev-server reload."""
+    from basketworld_jax.env.minimal import build_kernel_static_from_config
+
+    saved = next((item for item in list_analyses()
+                  if request.context_key and item['metadata'].get('client_context') == request.context_key), None)
+    if saved is None:
+        raise ValueError('The dev server has no live game or saved comparison matching this board. Reload the checkpoint to start a new situation.')
+    metadata = dict(saved['metadata'])
+    # The context includes the Situation token, board, player and action settings.
+    # Compare the request fields too before replaying the saved first step.
+    context = json.loads(request.context_key)
+    if (context[:5] != [request.token, request.selected_player, request.draft,
+                         request.player_deterministic, request.opponent_deterministic]
+            or metadata['selected_player'] != request.selected_player or metadata['draft'] != request.draft):
+        raise ValueError('The current selection or draft differs from the saved comparison.')
+    arrays, models, config, state = _load_capture(saved['id'], metadata)
+    jax, jnp = models[0].jax, models[0].jnp
+    evaluator = PossessionActionEvaluator(
+        static=build_kernel_static_from_config(config, jnp), config=config, state=state,
+        models=models, deterministic=[mode == 'deterministic' for mode in metadata['action_modes']],
+        selected_player=request.selected_player, jax=jax, jnp=jnp, role_flags=metadata['role_flags'])
+    metadata.update(analysis_mode=request.analysis_mode, seed=request.seed,
+                    rollouts_per_action=request.rollouts_per_action, recovered_from=saved['id'])
+    return evaluator, arrays, metadata
+
+
 def start_analysis(runtime, request):
     with LOCK:
         if any(job['status'] in ('queued', 'running') for job in JOBS.values()):
             raise ValueError('An action comparison is already running. Cancel it or wait for completion.')
-        evaluator, arrays, metadata = capture(runtime, request)
+        evaluator, arrays, metadata = capture(runtime, request) if runtime is not None else _recover_comparison(request)
         from basketworld_jax.provenance import capture_source_provenance
         metadata['source_provenance'] = capture_source_provenance()
         analysis_id = uuid.uuid4().hex
@@ -207,7 +313,8 @@ def _run(job, evaluator):
             for model in evaluator.models:
                 model.params = jax.device_put(model.params, jax.devices('cpu')[0])
             result = evaluator.run(count=job['metadata']['rollouts_per_action'], seed=job['metadata']['seed'],
-                                   cancel=job['cancel'], progress=progress)
+                                   cancel=job['cancel'], progress=progress,
+                                   analysis_mode=job['metadata'].get('analysis_mode', 'possession'))
         if job['cancel'].is_set():
             raise AnalysisCancelled()
         save(path / 'result.json', result)

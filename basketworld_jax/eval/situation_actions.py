@@ -42,6 +42,7 @@ def summarize(samples, actions, probabilities, reference, team_ids, selected_tea
         values = [r['value'] for r in records]
         differences = [by_action[action][i]['value'] - by_action[reference][i]['value'] for i in common]
         mean, ci = interval(values)
+        critic_mean, critic_ci = interval([r['critic_estimate'] for r in records if r.get('critic_estimate') is not None])
         advantage, advantage_ci = interval(differences)
         box = []
         if records:
@@ -56,6 +57,7 @@ def summarize(samples, actions, probabilities, reference, team_ids, selected_tea
                 box.append({'team': team, 'players': players, 'totals': totals})
         rows.append({'action': action, 'policy_probability': float(probabilities[action]),
                      'reference': action == reference, 'mean': mean, 'ci': ci,
+                     'critic_estimate': critic_mean, 'critic_ci': critic_ci,
                      'advantage': advantage, 'advantage_ci': advantage_ci, 'box_score': box,
                      'completed': sum(r['completed'] for r in by_action[action].values()),
                      'truncated': sum(not r['completed'] for r in by_action[action].values()),
@@ -82,18 +84,26 @@ class PossessionActionEvaluator:
         if not self.actions:
             raise ValueError('The selected player has no legal actions.')
         self.step = jax.jit(self._step)
+        self.critic_step = jax.jit(self._critic_step)
+        self.value_after_step = jax.jit(self._critic_target)
         self.root_policy = jax.jit(self._root_policy)
         self.root_policy_batch = jax.jit(jax.vmap(self._root_policy))
         self.root_raw_policy = jax.jit(self._root_raw_policy)
 
-    def _team(self, state, team, key, forced_action):
-        jax, jnp, raw = self.jax, self.jnp, self.models[team]
+    def _team_inputs(self, state, team):
+        jnp, raw = self.jnp, self.models[team]
         ids = jnp.asarray(self.team_ids[team], dtype=jnp.int32)
         role = jnp.where(state.offense_team == team, self.role_flags[0], self.role_flags[1])
         obs = build_policy_observation_batch_with_role_flag(self.static, state, role, jnp, **_observation_kwargs(raw.spec))
         obs = _adapt_policy_observation_to_spec(obs, self.static, raw.spec, jnp)
         context = build_policy_intent_context_batch_with_role_flag(self.static, state, role, jnp)
         mask = build_action_masks_batch(self.static, state, jnp)[:, ids]
+        return obs, mask, context
+
+    def _team(self, state, team, key, forced_action):
+        jax, jnp, raw = self.jax, self.jnp, self.models[team]
+        ids = jnp.asarray(self.team_ids[team], dtype=jnp.int32)
+        obs, mask, context = self._team_inputs(state, team)
         forced = jnp.where(ids[None, :] == self.selected_player, forced_action, -1)
         if str(getattr(raw.spec, 'team_action_mode', 'independent')) == 'autoregressive':
             out = run_actor_critic(raw.params, obs, mask, raw.spec, key, jax, jnp,
@@ -124,7 +134,7 @@ class PossessionActionEvaluator:
         mask = build_action_masks_batch(self.static, self.state, self.jnp)[:, ids]
         return raw._player_first_runner(raw.params, obs, mask, context)[self.team_ids[self.selected_team].index(self.selected_player)]
 
-    def _step(self, states, keys, forced_actions):
+    def _transition(self, states, keys, forced_actions):
         jax, jnp = self.jax, self.jnp
         def choose(state, key, forced):
             splits = jax.random.split(key, 4)
@@ -137,15 +147,41 @@ class PossessionActionEvaluator:
         actions, next_keys, env_keys = jax.vmap(choose)(states, keys, forced_actions)
         step = step_batch_game_clock if self.config.episode_end_mode == 'game_clock' else step_batch_minimal
         out = step(self.static, states, actions, env_keys, jax, jnp)
+        return out, next_keys
+
+    def _step(self, states, keys, forced_actions):
+        out, next_keys = self._transition(states, keys, forced_actions)
         events = {field: getattr(out, field) for field in EVENT_FIELDS}
         truncated = out.truncated.astype(bool)
-        return out.state, next_keys, out.possession_ended.astype(bool) | out.done.astype(bool) | truncated, truncated, events
+        ended = out.possession_ended.astype(bool) | out.done.astype(bool) | truncated
+        return out.state, next_keys, ended, truncated, events, out.rewards, out.done
 
-    def run(self, *, count, seed, cancel, progress, chunk_size=4, max_steps=256):
+    def _critic_step(self, states, keys, forced_actions, gamma, reward_scale):
+        out, _ = self._transition(states, keys, forced_actions)
+        return self._critic_target(out.state, out.rewards, out.done, out.truncated, gamma, reward_scale)
+
+    def _critic_target(self, state, rewards, done, truncated, gamma, reward_scale):
+        team = self.selected_team
+        raw = self.models[team]
+        obs, mask, context = self._team_inputs(state, team)
+        continuation = raw._masked_runner(raw.params, obs, mask, context)['values']
+        # PPO bootstraps at game-clock time limits, but never after a true terminal.
+        bootstrap = ~done.astype(bool) | (truncated.astype(bool) & (self.config.episode_end_mode == 'game_clock'))
+        reward = self.jnp.sum(rewards[:, self.team_ids[team]], axis=1) * reward_scale
+        return reward + gamma * self.jnp.where(bootstrap, continuation, 0.)
+
+    def run(self, *, count, seed, cancel, progress, chunk_size=4, max_steps=256, analysis_mode='possession'):
         jax, jnp = self.jax, self.jnp
         base = jax.random.PRNGKey(seed)
         root_key = jax.random.fold_in(base, 0x7fffffff)
         raw_probabilities = np.asarray(self.root_raw_policy(root_key)).tolist()
+        metadata = getattr(self.models[self.selected_team], 'metadata', {})
+        gamma = metadata.get('trainer_config', {}).get('gamma')
+        reward_scale = float(self.static.task_reward_scale) * float(metadata.get('last_metrics', {}).get('task_reward_scale', 1.0))
+        if analysis_mode == 'critic':
+            if gamma is None:
+                raise ValueError('The selected checkpoint does not record its training discount (gamma).')
+            return self._run_critic(count, base, raw_probabilities, cancel, progress, chunk_size, gamma, reward_scale)
         # Match the policy keys used on the first rollout step, without forcing
         # the selected player's action. Average over player orders and prior actions.
         sums = np.zeros(len(raw_probabilities), dtype=float)
@@ -171,13 +207,16 @@ class PossessionActionEvaluator:
             truncated = np.zeros(size, dtype=bool)
             players = [[empty_box_score() for _ in range(n_players)] for _ in range(size)]
             turnovers = [[0, 0] for _ in range(size)]
+            first_step_values = None
             for step_index in range(max_steps):
                 if cancel.is_set():
                     raise AnalysisCancelled()
                 prior_offense = np.asarray(states.offense_team)
                 previous = states
                 forced = jnp.asarray(candidates if step_index == 0 else np.full(size, -1), dtype=jnp.int32)
-                updated, keys, ended, step_truncated, events = self.step(states, keys, forced)
+                updated, keys, ended, step_truncated, events, rewards, done = self.step(states, keys, forced)
+                if step_index == 0 and gamma is not None:
+                    first_step_values = np.asarray(self.value_after_step(updated, rewards, done, step_truncated, gamma, reward_scale))
                 ended, step_truncated, events = jax.device_get((ended, step_truncated, events))
                 truncated |= active & np.asarray(step_truncated)
                 for row in np.flatnonzero(active):
@@ -196,15 +235,41 @@ class PossessionActionEvaluator:
                 difference = scores[row, self.selected_team] - scores[row, 1 - self.selected_team]
                 samples.append({'index': int(index), 'action': int(action), 'completed': not bool(active[row] or truncated[row]),
                                 'value': float(difference), 'scores': scores[row].tolist(),
+                                'critic_estimate': float(first_step_values[row]) if first_step_values is not None else None,
                                 'players': [[p[f] for f in BOX_SCORE_FIELDS] for p in players[row]],
                                 'unattributed_turnovers': turnovers[row]})
             progress(min(count, offset + chunk_size) * len(self.actions), count * len(self.actions))
         rows = summarize(samples, self.actions, probabilities, reference, self.team_ids, self.selected_team)
         for row in rows:
             row['raw_probability'] = float(raw_probabilities[row['action']])
-        return {'rows': rows,
+        return {'rows': rows, 'gamma': gamma, 'reward_scale': reward_scale,
                 'policy_probability_method': 'mean_unforced_rollout_contexts',
                 'samples': samples, 'box_score_fields': list(BOX_SCORE_FIELDS), 'reference_action': reference,
                 'probabilities': probabilities, 'selected_team': self.selected_team, 'team_ids': self.team_ids,
                 'interval_method': '95% normal approximation; paired differences; common completed seed indices',
                 'root_policy_key': np.asarray(root_key).tolist(), 'max_steps': max_steps}
+
+    def _run_critic(self, count, base, probabilities, cancel, progress, chunk_size, gamma, reward_scale):
+        jax, jnp = self.jax, self.jnp
+        samples = []
+        estimates = []
+        candidates = np.tile(self.actions, chunk_size)
+        states = jax.tree_util.tree_map(lambda x: jnp.repeat(x, len(candidates), axis=0), self.state)
+        for offset in range(0, count, chunk_size):
+            if cancel.is_set():
+                raise AnalysisCancelled()
+            indices = np.repeat(np.arange(offset, offset + chunk_size), len(self.actions))
+            keys = jax.vmap(lambda i: jax.random.fold_in(base, i))(jnp.asarray(indices, dtype=jnp.uint32))
+            batch = np.asarray(self.critic_step(states, keys, jnp.asarray(candidates), gamma, reward_scale))
+            valid = indices < count
+            estimates.append(batch[valid].reshape(-1, len(self.actions)))
+            samples.extend({'index': int(i), 'action': int(a), 'critic_estimate': float(v)}
+                           for i, a, v in zip(indices[valid], candidates[valid], batch[valid]))
+            progress(len(samples), count * len(self.actions))
+        rows = []
+        for action, values in zip(self.actions, np.concatenate(estimates).T):
+            mean, ci = interval(values)
+            rows.append({'action': action, 'raw_probability': probabilities[action],
+                         'critic_estimate': mean, 'ci': ci})
+        return {'analysis_mode': 'critic', 'rows': rows, 'samples': samples, 'selected_team': self.selected_team,
+                'gamma': gamma, 'reward_scale': reward_scale}

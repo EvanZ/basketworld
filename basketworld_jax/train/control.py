@@ -103,6 +103,8 @@ def write_training_status(
     for key, value in (metrics or {}).items():
         if key.startswith(("learner_points_", "learner_score_", "learner_completed_game_")) or key in {"completed_game_count", "truncated_game_count"}:
             summary[key] = value
+    if "evolving_opponents" in (metrics or {}):
+        summary["evolving_opponents"] = metrics["evolving_opponents"]
     atomic_write_json(
         path,
         {

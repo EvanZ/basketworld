@@ -606,6 +606,8 @@ class JaxDevRuntime:
         self.static = build_kernel_static_from_config(self.environment_config, self.jnp)
         self._clearance_zone_cells_cache: tuple[tuple[int, int], ...] | None = None
         self._step_batch_runner = None
+        self._reset_runner = None
+        self._observation_runner = None
         self._fast_action_mask = None
         self._fast_shot_probability = None
         self._fast_ep_by_player = None
@@ -671,6 +673,8 @@ class JaxDevRuntime:
         """Discard interactive JIT kernels after a static/config runtime change."""
         with self._fast_kernel_lock:
             self._step_batch_runner = None
+            self._reset_runner = None
+            self._observation_runner = None
             self._fast_action_mask = None
             self._fast_shot_probability = None
             self._fast_ep_by_player = None
@@ -688,45 +692,9 @@ class JaxDevRuntime:
         substantial compilation cost of the complete environment kernel.
         """
         if self._step_batch_runner is None:
-            static = self.static
-            jax = self.jax
-            jnp = self.jnp
+            from basketworld_jax.fast_mode import make_fast_step_runner
+            self._step_batch_runner = make_fast_step_runner(self.static, self.jax, self.jnp)
 
-            def _runner(
-                state,
-                actions,
-                rng_keys,
-                multi_possession_limit,
-                made_basket_restart_mode,
-                check_deadline_steps,
-                check_setup_steps,
-            ):
-                # These game settings change transition values, not shapes.
-                # Keep them dynamic so in-game configuration reuses the
-                # prepared Fast Mode executable.
-                runtime_static = static._replace(
-                    multi_possession_limit=multi_possession_limit,
-                    made_basket_restart_mode=made_basket_restart_mode,
-                    check_deadline_steps=check_deadline_steps,
-                    check_setup_steps=check_setup_steps,
-                )
-                output = step_batch_minimal(runtime_static, state, actions, rng_keys, jax, jnp)
-                # Fast Mode needs the next action mask only for a compact
-                # board payload.  Produce it in the compiled transition rather
-                # than launching another eager JAX program after every frame.
-                shot_profile = build_shot_profile_batch(
-                    runtime_static,
-                    output.state,
-                    jnp,
-                )
-                return (
-                    output,
-                    build_action_masks_batch(runtime_static, output.state, jnp),
-                    shot_profile["probability"],
-                    shot_profile["expected_points"],
-                )
-
-            self._step_batch_runner = jax.jit(_runner)
         return self._step_batch_runner
 
     def fast_kernel_status(self) -> dict[str, Any]:
@@ -1220,7 +1188,10 @@ class JaxDevRuntime:
         self._situation = None
         self._live_history = None
         key = self.jax.random.PRNGKey(int(seed or 0)) if seed is not None else self._next_key()
-        self.state = reset_batch_minimal(self.static, self.jnp.asarray([key]), self.jax, self.jnp)
+        if self._reset_runner is None:
+            from basketworld_jax.fast_mode import make_reset_runner
+            self._reset_runner = make_reset_runner(self.static, self.jax, self.jnp)
+        self.state = self._reset_runner(self.jnp.asarray([key]))
         if self.league_roster_updates is not None:
             self.state = self.state._replace(**{
                 key: self.jnp.asarray(value) for key, value in self.league_roster_updates.items()
@@ -1470,59 +1441,24 @@ class JaxDevRuntime:
         # offense-side roster.  In multi-possession mode that is Team A/B
         # identity, not the role on the current possession.
         team_is_a = bool(observer_is_offense)
-        role_flag = self._role_flag_for_team(team_is_a)
-        obs = build_policy_observation_batch_with_role_flag(
-            self.static,
-            self.state,
-            role_flag,
-            self.jnp,
-            model_type=str(self.raw_model.spec.model_type),
-            rebound_win_prob_features=bool(getattr(self.raw_model.spec, "rebound_win_prob_features", False)),
-            rebound_target_observation_features=bool(getattr(self.raw_model.spec, "rebound_target_observation_features", True)),
-            multi_possession_features=bool(getattr(self.raw_model.spec, "multi_possession_features", False)),
-            shooting_skill_features=int(getattr(self.raw_model.spec, 'observation_schema_version', 1)) >= 7,
-            team_clearance_features=(
-                int(getattr(self.raw_model.spec, "observation_schema_version", 1)) >= 6
-            ),
-            check_clearance_features=(
-                int(getattr(self.raw_model.spec, "observation_schema_version", 1)) >= 5
-            ),
-        )
-        obs = _adapt_policy_observation_to_spec(obs, self.static, self.raw_model.spec, self.jnp)
-        players, globals_vec, _ = build_token_observation_components_batch(
-            self.static,
-            self.state,
-            role_flag,
-            self.jnp,
-            rebound_win_prob_features=bool(
-                getattr(self.raw_model.spec, "rebound_win_prob_features", False)
-            ),
-            rebound_target_observation_features=bool(getattr(self.raw_model.spec, "rebound_target_observation_features", True)),
-            multi_possession_features=bool(getattr(self.raw_model.spec, "multi_possession_features", False)),
-            shooting_skill_features=int(getattr(self.raw_model.spec, 'observation_schema_version', 1)) >= 7,
-            team_clearance_features=(
-                int(getattr(self.raw_model.spec, "observation_schema_version", 1)) >= 6
-            ),
-            check_clearance_features=(
-                int(getattr(self.raw_model.spec, "observation_schema_version", 1)) >= 5
-            ),
-        )
-        skills = self.jnp.stack(
-            [
-                self.state.layup_pct[:, self._team_ids(team_is_a)] - self.static.base_layup_pct,
-                self.state.three_pt_pct[:, self._team_ids(team_is_a)] - self.static.base_three_pt_pct,
-                self.state.dunk_pct[:, self._team_ids(team_is_a)] - self.static.base_dunk_pct,
-            ],
-            axis=-1,
-        ).reshape((1, -1))
+        arrays = self._observation_arrays(self.raw_model.spec, team_is_a)
+        obs = _adapt_policy_observation_to_spec(arrays['obs'], self.static, self.raw_model.spec, self.jnp)
         return {
-            "obs": np.asarray(self.jax.device_get(obs[0]), dtype=np.float32),
-            "action_mask": self.action_mask(),
-            "role_flag": np.asarray([role_flag], dtype=np.float32),
-            "skills": np.asarray(self.jax.device_get(skills[0]), dtype=np.float32),
-            "players": np.asarray(self.jax.device_get(players[0]), dtype=np.float32),
-            "globals": np.asarray(self.jax.device_get(globals_vec[0]), dtype=np.float32),
+            name: np.asarray(self.jax.device_get(obs[0] if name == 'obs' else value),
+                             dtype=np.int8 if name == 'action_mask' else np.float32)
+            for name, value in arrays.items()
         }
+
+    def _observation_arrays(self, spec, team_is_a):
+        from basketworld_jax.fast_mode import make_observation_runner, observation_options
+        options = observation_options(spec)
+        if self._observation_runner is None or self._observation_runner.options != options:
+            self._observation_runner = make_observation_runner(self.static, options, self.jax, self.jnp)
+        return self._observation_runner(
+            self.state,
+            self.jnp.asarray(self._role_flag_for_team(team_is_a), dtype=self.jnp.float32),
+            self.jnp.asarray(self._team_ids(team_is_a), dtype=self.jnp.int32),
+        )
 
     def action_mask(self) -> np.ndarray:
         # Action masks are needed for manual editing/stepping.  Keep this path
@@ -1549,25 +1485,9 @@ class JaxDevRuntime:
                 attention_weights=None,
             )
         role_flag = self._role_flag_for_team(team_is_a)
-        flat_obs = build_policy_observation_batch_with_role_flag(
-            self.static,
-            self.state,
-            role_flag,
-            self.jnp,
-            model_type=str(raw.spec.model_type),
-            rebound_win_prob_features=bool(getattr(raw.spec, "rebound_win_prob_features", False)),
-            rebound_target_observation_features=bool(getattr(raw.spec, "rebound_target_observation_features", True)),
-            multi_possession_features=bool(getattr(raw.spec, "multi_possession_features", False)),
-            shooting_skill_features=int(getattr(raw.spec, 'observation_schema_version', 1)) >= 7,
-            team_clearance_features=(
-                int(getattr(raw.spec, "observation_schema_version", 1)) >= 6
-            ),
-            check_clearance_features=(
-                int(getattr(raw.spec, "observation_schema_version", 1)) >= 5
-            ),
-        )
-        flat_obs = _adapt_policy_observation_to_spec(flat_obs, self.static, raw.spec, self.jnp)
-        full_action_mask = build_action_masks_batch(self.static, self.state, self.jnp)
+        arrays = self._observation_arrays(raw.spec, team_is_a)
+        flat_obs = _adapt_policy_observation_to_spec(arrays['obs'], self.static, raw.spec, self.jnp)
+        full_action_mask = arrays['action_mask'][None, ...]
         team_ids_device = self.static.offense_ids if team_is_a else self.static.defense_ids
         team_ids = [int(v) for v in np.asarray(team_ids_device).reshape(-1).tolist()]
         team_action_mask = self.jnp.take(full_action_mask, team_ids_device, axis=1)

@@ -28,7 +28,7 @@ const props = defineProps({
   situationEditing: Boolean, situationSelected: { type: Number, default: null },
   playbackRunning: Boolean,
   animationPaused: { type: Boolean, default: false },
-  animationDuration: { type: Number, default: 900 },
+  animationDuration: Number,
   captureProgress: { type: Number, default: 1 },
   captureTimeMs: { type: Number, default: null },
   gameHistory: {

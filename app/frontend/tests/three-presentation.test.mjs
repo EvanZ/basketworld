@@ -95,6 +95,7 @@ test('on-ball guarding and occasional swipes are deterministic and never change 
 
 test('pass and shot beats stay readable at fast movement speeds and preserve slower settings', () => {
   const s = state();
+  assert.equal(transitionDurationMs(s), 1500);
   assert.equal(transitionDurationMs(s, 250), 250);
   const pass = { ...s, last_action_results: { passes: { 0: { success: true, target: 3 } } } };
   const shot = { ...s, last_action_results: { shots: { 0: { distance: 5, success: true } } } };
@@ -112,6 +113,8 @@ test('interrupted live motion starts at the displayed pose and still reaches the
   const before = JSON.stringify({ origin, start, plan });
   const resumed = blendInterruptedFrame(start, origin, start);
   resumed.poses.forEach((p, i) => p.position.forEach((v, k) => assert.ok(Math.abs(v - origin.poses[i].position[k]) < 1e-12)));
+  resumed.poses[0].feet.forEach((foot, side) => foot.forEach((v, k) =>
+    assert.ok(Math.abs(v - origin.poses[0].feet[side][k]) < 1e-12)));
   resumed.ball.forEach((v, k) => assert.ok(Math.abs(v - origin.ball[k]) < 1e-12));
   const end = sampleTransition(plan, 1);
   assert.deepEqual(blendInterruptedFrame(end, origin, start), end);
@@ -169,6 +172,65 @@ test('facing and velocity distinguish forward, backpedal and lateral shuffle', (
   assert.equal(gaitForVelocity([0, 0, 0], 2).kind, 'idle');
 });
 
+test('neighboring moves swing one foot at a time and hold the other on the court', () => {
+  const prev = state();
+  const next = structuredClone(prev);
+  next.positions[0] = [1, 0];
+  const plan = buildTransition(next, prev);
+  // This tile is +X from the start. Face along travel, against it, or across it.
+  for (const [facing, lead] of [[Math.PI / 2, 0], [-Math.PI / 2, 0], [0, 1], [Math.PI, 0]]) {
+    plan.startFacing[0] = plan.facing[0] = facing;
+    const sample = t => sampleTransition(plan, t).poses[0];
+    const trail = 1 - lead;
+    const first = sample(.85 * .25);
+    const second = sample(.85 * .75);
+    assert.ok(first.feet[lead][1] > .07);
+    assert.equal(first.feet[trail][1], 0);
+    assert.ok(Math.abs(first.position[0] + first.feet[trail][0] - plan.start[0][0]) < 1e-12);
+    assert.ok(second.feet[trail][1] > .07);
+    assert.equal(second.feet[lead][1], 0);
+    assert.ok(Math.abs(second.position[0] + second.feet[lead][0] - plan.end[0][0]) < 1e-12);
+    assert.deepEqual(sample(1).feet, [[0, 0, 0, facing], [0, 0, 0, facing]]);
+  }
+});
+
+test('turns plant one shoe between steps, including while moving and before a delayed move', () => {
+  const prev = state();
+  for (const walking of [false, true]) for (const delayed of [false, true]) {
+    const next = structuredClone(prev);
+    if (walking) next.positions[0] = [1, 0];
+    if (delayed) next.last_action_results = { inbounds: [{ completed: false }] };
+    const plan = buildTransition(next, prev);
+    for (const turn of [Math.PI, -Math.PI, .15]) {
+      // The short turn crosses the +/-pi boundary.
+      plan.startFacing[0] = Math.PI - .05;
+      plan.facing[0] = Math.atan2(Math.sin(plan.startFacing[0] + turn), Math.cos(plan.startFacing[0] + turn));
+      const lifted = new Set();
+      let lastShoes;
+      for (let j = 0; j <= 200; j++) {
+        const { position, feet } = sampleTransition(plan, j / 200).poses[0];
+        const shoes = feet.map(([dx, lift, dz, yaw], side) => {
+          const stance = side ? .14 : -.14;
+          return { lift, x: position[0] + dx + stance * Math.cos(yaw),
+            z: position[2] + dz - stance * Math.sin(yaw), yaw };
+        });
+        assert.ok(shoes.some(shoe => shoe.lift === 0));
+        shoes.forEach((shoe, side) => {
+          if (shoe.lift > 0) lifted.add(side);
+          const last = lastShoes?.[side];
+          if (last?.lift === 0 && shoe.lift === 0) {
+            assert.ok(Math.hypot(shoe.x - last.x, shoe.z - last.z) < 1e-9);
+            assert.ok(Math.abs(Math.sin((shoe.yaw - last.yaw) / 2)) < 1e-9);
+          }
+          if (j === 200) assert.ok(Math.abs(Math.sin((shoe.yaw - plan.facing[0]) / 2)) < 1e-9);
+        });
+        lastShoes = shoes;
+      }
+      assert.equal(lifted.size, 2);
+    }
+  }
+});
+
 test('defensive matchups are one-to-one and resist small nearest-player changes', () => {
   const positions = [[0, 0, 0], [2, 0, 0], [.9, 0, 1], [1.1, 0, 1]];
   const old = { 2: 1, 3: 0 };
@@ -219,6 +281,30 @@ test('referee holds the check ball above its authoritative court location withou
   assert.equal(final.attachment,null);assert.deepEqual(final.ball,expected);
   assert.ok(final.referee);
   assert.equal(next.ball_holder,null);
+});
+
+test('setup, waiting for the check, and pickup use the live movement cadence', () => {
+  const prev = { ...state(), ball_holder: null, check_position: [4, 3] };
+  const next = structuredClone(prev);
+  next.positions[0] = [0, -1];
+  const live = buildTransition(next, prev);
+  for (const [from, to, check] of [
+    ['check_setup', 'check_setup', { setup: true }],
+    ['check_setup', 'awaiting_check', { setup: true }],
+    ['awaiting_check', 'awaiting_check', { completed: false }],
+    ['awaiting_check', 'live', { completed: true, pickup_player: 0 }],
+  ]) {
+    const plan = buildTransition({
+      ...next, game_phase: to, ball_holder: check.completed ? 0 : null,
+      last_action_results: { checks: [check] },
+    }, { ...prev, game_phase: from });
+    for (const t of [.2, .6, .85, 1]) {
+      const actual = sampleTransition(plan, t).poses[0];
+      const expected = sampleTransition(live, t).poses[0];
+      assert.deepEqual(actual.position, expected.position);
+      assert.deepEqual(actual.feet, expected.feet);
+    }
+  }
 });
 
 test('check handoff leaves the referee, reaches the recorded player and then resumes dribbling', () => {
